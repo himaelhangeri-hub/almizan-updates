@@ -79,6 +79,23 @@ function renderEntry(d) {
     } catch (e) { r.innerHTML = '<b class="bad">تعذر الاتصال.</b>'; } finally { b.disabled = false; }
   };
 }
+
+let drvShown = false;
+function renderDriver(d) {
+  if (drvShown) return; drvShown = true;
+  document.getElementById('co').textContent = d.company || 'الميزان برو'; document.getElementById('asof').textContent = 'تسجيل رحلة — ' + (d.label || '');
+  const I = (id, lb, t, ex) => `<div class="k">${lb}</div><input id="${id}" ${t === 'n' ? 'type="number" inputmode="decimal" min="0" step="0.01"' : 'maxlength="60"'} ${ex || ''} style="width:100%;padding:10px;font:inherit;margin:6px 0">`;
+  m.innerHTML = `<div class="card"><div class="k">المركبة</div><select id="dV" style="width:100%;padding:10px;font:inherit;margin:6px 0"><option value="">—</option>${(d.vehicles || []).map(v => `<option value="${esc(v.id)}">${esc(v.plate)}</option>`).join('')}</select>${I('dF', 'من', 't')}${I('dT', 'إلى', 't')}${I('dK', 'المسافة (كم)', 'n')}${I('dFu', 'الوقود', 'n')}${I('dTo', 'رسوم الطرق', 'n')}${I('dO', 'مصروفات أخرى', 'n')}${I('dN', 'ملاحظة', 't')}
+    <button id="dS" style="width:100%;padding:12px;background:#1e3a8a;color:#fff;border:0;border-radius:10px;font-weight:700;margin-top:8px">إرسال الرحلة</button><div id="dR" class="sub" style="margin-top:8px"></div></div>`;
+  document.getElementById('dS').onclick = async () => {
+    const b = document.getElementById('dS'), r = document.getElementById('dR'), g = id => document.getElementById(id).value; b.disabled = true;
+    try {
+      const x = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_submit', token, type: 'trip', vehicleId: g('dV'), from: g('dF'), to: g('dT'), km: g('dK'), fuel: g('dFu'), tolls: g('dTo'), other: g('dO'), note: g('dN') }) });
+      const j = await x.json();
+      if (j.ok) { r.innerHTML = '<b class="ok">✔ تم تسجيل الرحلة وسيراجعها المحاسب.</b>'; ['dF', 'dT', 'dK', 'dFu', 'dTo', 'dO', 'dN'].forEach(i => document.getElementById(i).value = ''); } else r.innerHTML = '<b class="bad">' + esc(j.message || 'تعذر الإرسال') + '</b>';
+    } catch (e) { r.innerHTML = '<b class="bad">تعذر الاتصال.</b>'; } finally { b.disabled = false; }
+  };
+}
 async function load() {
   if (token.length < 32) { m.innerHTML = '<div class="msg">الرابط ناقص. اطلب من المدير العام رابط متابعة جديداً.</div>'; return; }
   const rf = document.getElementById('rf'); rf.disabled = true;
@@ -86,7 +103,7 @@ async function load() {
     const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_data', token }), cache: 'no-store' });
     const d = await r.json();
     if (!r.ok || !d.ok) { m.innerHTML = `<div class="msg"><b>${esc(d.message || 'تعذر التحميل')}</b><br>اطلب من المدير العام رابطاً جديداً إن لزم.</div>`; return; }
-    if (d.kind === 'customer') renderStatement(d); else if (d.kind === 'entry') renderEntry(d); else render(d);
+    if (d.kind === 'customer') renderStatement(d); else if (d.kind === 'entry') renderEntry(d); else if (d.kind === 'driver') renderDriver(d); else render(d);
   } catch (e) { m.innerHTML = '<div class="msg">تعذر الاتصال بالإنترنت. حاول مرة أخرى.</div>'; }
   finally { rf.disabled = false; }
 }
