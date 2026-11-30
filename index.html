@@ -1,828 +1,133 @@
-// الميزان برو ERP — دالة الخادم (ملف واحد) — جميع الحقوق محفوظة لمالك النظام
-// @ts-nocheck
-import { createClient } from 'npm:@supabase/supabase-js@2';
-// الميزان برو ERP — منطق الخادم (تسجيل الدخول بكود الإيميل + المستخدمون + مزامنة البيانات)
-// جميع الحقوق محفوظة لمالك النظام
-// هذا الملف مستقل عن قاعدة البيانات: يتعامل مع "store" و"mail" يُمرَّران له (للاختبار والتشغيل).
-
-const enc = new TextEncoder();
-const toHex = (buf) => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, '0')).join('');
-const fromHex = (h) => new Uint8Array((h.match(/.{2}/g) || []).map(x => parseInt(x, 16)));
-const sha256Hex = async (s) => toHex(await crypto.subtle.digest('SHA-256', enc.encode(s)));
-function safeEqual(a, b) {
-  a = String(a); b = String(b);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
-  return diff === 0;
-}
-async function pbkdf2(password, salt, iterations) {
-  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256));
-}
-async function hashPassword(password) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iterations = 100000;
-  return `pbkdf2$${iterations}$${toHex(salt)}$${toHex(await pbkdf2(password, salt, iterations))}`;
-}
-async function verifyPassword(password, stored) {
-  const [alg, iter, salt, hash] = String(stored || '').split('$');
-  if (alg !== 'pbkdf2' || !iter || !salt || !hash) return false;
-  return safeEqual(toHex(await pbkdf2(password, fromHex(salt), parseInt(iter, 10))), hash);
-}
-const randomHex = (bytes) => toHex(crypto.getRandomValues(new Uint8Array(bytes)));
-function randomCode() {
-  const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1000000;
-  return String(n).padStart(6, '0');
-}
-
-const CODE_TTL_MS = 2 * 60 * 1000;          // صلاحية الكود دقيقتان
-const RESEND_COOLDOWN_MS = 30 * 1000;       // أقل مدة بين إرسالين
-const APPROVAL_TTL_MS = 10 * 60 * 1000;     // مهلة موافقة المالك على طلب الدخول
-const APPROVAL_VALID_FOR_RESEND_MS = 15 * 60 * 1000;
-const MAX_CODE_ATTEMPTS = 5;
-const MAX_REQUESTS_PER_WINDOW = 5;
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;    // تُجدَّد مع النشاط
-const WINDOW_MS = 15 * 60 * 1000;
-const MAX_FAILS_PER_USER = 8;
-const MAX_FAILS_PER_IP = 20;
-
-const fail = (status, error, message, extra = {}) => ({ status, body: { ok: false, error, message, ...extra } });
-const ok = (extra = {}) => ({ status: 200, body: { ok: true, ...extra } });
-const weakPw = (p) => String(p).length < 8 || !/[A-Za-z\u0600-\u06FF]/.test(p) || !/\d/.test(p);
-const PW_ERR = 'كلمة المرور يجب ألا تقل عن 8 أحرف وتحتوي على حروف وأرقام.';
-const normUser = (u) => String(u || '').trim().toLowerCase();
-const TAB_KEYS = ['journal', 'tax', 'suppliers', 'custody', 'loans', 'costCenters', 'customers', 'invoices', 'attachments', 'payroll', 'inventory', 'settings'];
-function normalizePermissions(p) {
-  const tabs = {};
-  for (const k of TAB_KEYS) tabs[k] = !!(p && p.tabs && p.tabs[k]);
-  const viewOnly = {};
-  for (const k of TAB_KEYS) viewOnly[k] = !!(p && p.viewOnly && p.viewOnly[k]);
-  const mx = Number(p && p.maxEntry); // حد أقصى لإجمالي مدين القيد (0 = بلا حد)
-  return { tabs, viewOnly, maxEntry: Number.isFinite(mx) && mx > 0 ? Math.round(mx * 100) / 100 : 0, lockPosted: !!(p && p.lockPosted), delete: !!(p && p.delete), export: !(p && p.export === false) };
-}
-const defaultPermissions = () => ({ tabs: Object.fromEntries(TAB_KEYS.map(k => [k, true])), viewOnly: {}, maxEntry: 0, lockPosted: false, delete: false, export: true });
-// هل كل الشاشات المسموحة لهذه المجموعة «عرض فقط»؟
-function viewOnlyFor(perm, tabs) { const allowed = tabs.filter(t => perm.tabs[t]); return allowed.length > 0 && allowed.every(t => perm.viewOnly[t]); }
-function normalizeEmail(v) {
-  const e = String(v || '').trim().toLowerCase();
-  return e.length <= 120 && /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/.test(e) ? e : '';
-}
-const maskEmail = (e) => e ? String(e).replace(/^(.).*?(@.*)$/, '$1•••$2') : '';
-const EMAIL_ERR = 'البريد الإلكتروني غير صالح. اكتبه بالشكل name@gmail.com';
-const publicUser = (u) => ({ id: u.id, username: u.username, fullName: u.full_name, role: u.role, active: u.active, email: u.email || '', permissions: u.role === 'admin' ? null : normalizePermissions(u.permissions), createdAt: u.created_at, lastLogin: u.last_login });
-const fmtTime = (ms) => new Date(ms).toLocaleString('ar-SA', { timeZone: 'Asia/Riyadh', hour12: true });
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-
-let OWNER_CONTACT = '';
-function mailShell(title, body) {
-  return `<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;max-width:520px;margin:auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden">
-  <div style="background:#1e3a8a;color:#fff;padding:14px 18px;font-weight:bold">الميزان برو ERP — ${esc(title)}</div>
-  <div style="padding:18px;line-height:1.9;color:#0f172a">${body}</div>
-  <div style="background:#f1f5f9;color:#64748b;font-size:11px;padding:10px 18px">جميع الحقوق محفوظة © الميزان برو ERP — ${esc(OWNER_CONTACT)}</div></div>`;
-}
-const mailRow = (k, v) => `<div><span style="color:#64748b">${esc(k)}:</span> <b>${esc(v)}</b></div>`;
-
-
-// ==================== حماية البيانات في الخادم + سجل التدقيق ====================
-const COLLECTIONS = { journals: 'قيود اليومية', taxRecords: 'السجلات الضريبية', suppliers: 'الموردون', custodies: 'العهد', loans: 'السلف', costCenters: 'مراكز التكلفة', customers: 'العملاء', invoices: 'الفواتير', attachments: 'المرفقات', accounts: 'شجرة الحسابات', employees: 'الموظفون', payrolls: 'مسيرات الرواتب', items: 'أصناف المخزون', stockMoves: 'حركات المخزون', bankRecs: 'التسوية البنكية', draftJournals: 'مسودات القيود', vouchers: 'سندات القبض والصرف', fixedAssets: 'الأصول الثابتة', recurring: 'القيود المتكررة', quotes: 'عروض الأسعار وأوامر الشراء', notes: 'إشعارات الدائن والمدين', lots: 'دفعات وصلاحيات الأصناف', whmoves: 'التحويلات بين المخازن', recinv: 'الفواتير المتكررة', vehicles: 'المركبات', trips: 'الرحلات', dnotes: 'إشعارات التسليم', trash: 'سلة المحذوفات' };
-// المجموعات التي تملكها شاشة واحدة: أي تغيير فيها يتطلب صلاحية هذه الشاشة
-const OWNER_TAB = { suppliers: ['suppliers', 'tax', 'journal'], custodies: ['custody', 'journal'], loans: ['loans'], costCenters: ['costCenters'], customers: ['customers', 'invoices'], invoices: ['invoices'], employees: ['payroll'], payrolls: ['payroll'], items: ['inventory'], stockMoves: ['inventory', 'invoices'], draftJournals: ['journal'], vouchers: ['journal', 'customers', 'suppliers', 'custody'], fixedAssets: ['journal'], recurring: ['journal'], quotes: ['invoices', 'suppliers'], notes: ['invoices', 'suppliers', 'journal'], lots: ['inventory'], whmoves: ['inventory'], recinv: ['invoices'], vehicles: ['costCenters'], trips: ['invoices', 'costCenters'], dnotes: ['invoices'], trash: ['journal', 'tax', 'suppliers', 'custody', 'loans', 'customers', 'invoices', 'payroll', 'inventory'], attachments: ['attachments', 'journal', 'tax', 'suppliers', 'custody', 'loans', 'invoices', 'payroll', 'inventory'] };
-// مجموعات تتأثر من عدة شاشات (القيد/الضريبة/الحسابات تُنشأ تلقائياً من الفواتير والعهد...)
-const SHARED_TABS = ['journal', 'tax', 'suppliers', 'custody', 'loans', 'customers', 'invoices', 'payroll', 'inventory'];
-const keyOf = (x, i) => (x && typeof x === 'object' && (x.id ?? x.code ?? x.username)) != null ? String(x.id ?? x.code ?? x.username) : 'idx:' + i;
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-function diffData(oldData, newData) {
-  const out = {};
-  const keys = new Set([...Object.keys(oldData || {}), ...Object.keys(newData || {})]);
-  for (const k of keys) {
-    const o = (oldData || {})[k], n = (newData || {})[k];
-    if (Array.isArray(o) || Array.isArray(n)) {
-      const oa = Array.isArray(o) ? o : [], na = Array.isArray(n) ? n : [];
-      const om = new Map(oa.map((x, i) => [keyOf(x, i), x])), nm = new Map(na.map((x, i) => [keyOf(x, i), x]));
-      const added = [], removed = [], changed = [];
-      for (const [id, x] of nm) { if (!om.has(id)) added.push(id); else if (!same(om.get(id), x)) changed.push(id); }
-      for (const [id] of om) if (!nm.has(id)) removed.push(id);
-      if (added.length || removed.length || changed.length) out[k] = { added, removed, changed, before: [...removed, ...changed].slice(0, 20).map(id => om.get(id)) };
-    } else if (!same(o, n)) {
-      out[k] = { scalar: true, before: o };
-    }
-  }
-  return out;
-}
-function guardChanges(user, diff) {
-  if (user.role === 'admin') return null;
-  const perm = normalizePermissions(user.permissions);
-  const anyShared = SHARED_TABS.some(t => perm.tabs[t]);
-  for (const [k, d] of Object.entries(diff)) {
-    const label = COLLECTIONS[k] || k;
-    if (d.scalar) {
-      if (k === 'company' && perm.tabs.settings) continue;
-      return `ليس لديك صلاحية تعديل «${label}».`;
-    }
-    if (!COLLECTIONS[k]) return `ليس لديك صلاحية تعديل «${label}».`;
-    if (k === 'bankRecs') return 'التسوية البنكية للمدير العام فقط.';
-    if (k === 'accounts') {
-      if (d.removed.length || d.changed.length) return 'تعديل أو حذف الحسابات للمدير العام فقط.';
-      if (d.added.length && !anyShared) return 'ليس لديك صلاحية إضافة حسابات.';
-      continue;
-    }
-    const tab = OWNER_TAB[k];
-    if (tab && !tab.some(t => perm.tabs[t])) return `ليس لديك صلاحية على «${label}».`;
-    if (!tab && !anyShared && !perm.tabs.journal && !perm.tabs.tax) return `ليس لديك صلاحية على «${label}».`;
-    if (k === 'journals' && (d.added.length || d.changed.length || d.removed.length) && !anyShared) return `ليس لديك صلاحية على «${label}».`;
-    if (k === 'journals' && viewOnlyFor(perm, SHARED_TABS)) return `صلاحيتك على «${label}» للعرض فقط.`;
-    if (tab && viewOnlyFor(perm, tab)) return `صلاحيتك على «${label}» للعرض فقط.`;
-    if (k === 'journals' && perm.lockPosted && d.changed.length) return 'لا يمكنك تعديل قيد مرحّل (الصلاحية تسمح بالإضافة فقط).';
-    if (d.removed.length && !perm.delete && k !== 'draftJournals') return `ليس لديك صلاحية الحذف («${label}»).`;
-  }
-  return null;
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1e3a8a">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="الميزان برو"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20180%20180%27%3E%3Crect%20width%3D%27180%27%20height%3D%27180%27%20rx%3D%2738%27%20fill%3D%27%231e3a8a%27/%3E%3Ctext%20x%3D%2790%27%20y%3D%27118%27%20font-size%3D%2796%27%20text-anchor%3D%27middle%27%20fill%3D%27%23fff%27%20font-family%3D%27Arial%27%3E%E2%9A%96%3C/text%3E%3C/svg%3E"><link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20180%20180%27%3E%3Crect%20width%3D%27180%27%20height%3D%27180%27%20rx%3D%2738%27%20fill%3D%27%231e3a8a%27/%3E%3Ctext%20x%3D%2790%27%20y%3D%27118%27%20font-size%3D%2796%27%20text-anchor%3D%27middle%27%20fill%3D%27%23fff%27%20font-family%3D%27Arial%27%3E%E2%9A%96%3C/text%3E%3C/svg%3E">
+<title>متابعة الميزان برو</title>
+<style>
+:root{--bg:#f1f5f9;--card:#fff;--tx:#0f172a;--mut:#64748b;--bd:#e2e8f0;--pri:#1e3a8a;--ok:#047857;--bad:#b91c1c;--warn:#b45309}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1220;--card:#152033;--tx:#eef3fb;--mut:#9fb2d0;--bd:#2c3d5c;--pri:#60a5fa;--ok:#34d399;--bad:#f87171;--warn:#fbbf24}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:Tahoma,"Segoe UI",system-ui,sans-serif;padding:0 0 env(safe-area-inset-bottom)}
+header{background:#1e3a8a;color:#fff;padding:14px 16px calc(14px);position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:8px}
+header h1{font-size:16px;margin:0}header small{opacity:.8;font-size:11px;display:block;margin-top:2px}
+button{font:inherit;cursor:pointer}
+#rf{background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:10px;padding:8px 12px;font-weight:700;font-size:12px}
+main{padding:12px 14px;max-width:760px;margin:auto}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:12px}
+.card .k{font-size:11px;color:var(--mut);font-weight:700}
+.card .v{font-size:19px;font-weight:800;margin-top:4px;direction:ltr;text-align:right;font-variant-numeric:tabular-nums}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+h2{font-size:13px;margin:18px 2px 8px;color:var(--mut)}
+.row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--bd);font-size:13px}
+.row:last-child{border:0}.row b{direction:ltr;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sub{font-size:11px;color:var(--mut)}
+.msg{margin:40px 16px;text-align:center;line-height:2}
+.flag{background:#fef3c7;color:#78350f;border-radius:12px;padding:10px 12px;font-size:12px;font-weight:700;margin-bottom:10px}
+@media(prefers-color-scheme:dark){.flag{background:#3b2e0b;color:#fde68a}}
+footer{padding:16px;text-align:center;font-size:10px;color:var(--mut)}
+</style>
+</head>
+<body>
+<header><div><h1 id="co">الميزان برو</h1><small id="asof">…</small></div><button id="rf" onclick="load()">تحديث ⟳</button></header>
+<main id="m"><div class="msg">جاري التحميل…</div></main>
+<footer>عرض للقراءة فقط • الميزان برو ERP</footer>
+<script>
+const API = 'https://zktkuxgiahtuyjgtmjfq.supabase.co/functions/v1/almizan';
+const token = (location.hash || '').replace(/^#/, '').trim();
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const f = n => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const m = document.getElementById('m');
+function box(k, v, cls) { return `<div class="card"><div class="k">${k}</div><div class="v ${cls || ''}">${f(v)}</div></div>`; }
+function list(title, arr, empty) { return `<h2>${title}</h2><div class="card">${arr.length ? arr.map(x => `<div class="row"><span>${esc(x.name)}</span><b>${f(x.amount)}</b></div>`).join('') : `<div class="sub">${empty}</div>`}</div>`; }
+function render(d) {
+  const s = d.summary; document.getElementById('co').textContent = s.company || 'الميزان برو'; document.getElementById('asof').textContent = 'بيانات حتى ' + s.asOf + ' • ' + new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' });
+  m.innerHTML = (s.reviews ? `<div class="flag">🚩 ${s.reviews} معاملة بانتظار إعادة النظر</div>` : '') +
+    `<div class="grid">${box('الصندوق', s.cash)}${box('البنك', s.bank)}${box('مبيعات الشهر', s.salesMonth, 'ok')}${box('مبيعات السنة', s.salesYear, 'ok')}${box('مصروفات الشهر', s.expMonth, 'warn')}${box('مصروفات السنة', s.expYear, 'warn')}${box('مستحق من العملاء', s.receivables)}${box('منها متأخر +30 يوماً', s.overdue, s.overdue > 0 ? 'bad' : '')}${box('مستحق للموردين', s.payables)}${box('صافي الضريبة المستحقة', s.vatNet, s.vatNet > 0 ? 'warn' : '')}${box('قيمة المخزون', s.inventory)}<div class="card"><div class="k">فواتير هذا الشهر</div><div class="v">${s.invoicesMonth}</div></div></div>` +
+    list('أكبر المستحقات على العملاء', s.topCustomers, 'لا توجد مستحقات.') + list('أكبر المستحقات للموردين', s.topSuppliers, 'لا توجد مستحقات.') +
+    `<h2>آخر الفواتير</h2><div class="card">${s.recent.length ? s.recent.map(i => `<div class="row"><span>${esc(i.no)}<div class="sub">${esc(i.date)} • ${esc(i.customer || 'عميل نقدي')}</div></span><b>${f(i.total)}${i.remain > 0 ? `<div class="sub bad">متبقي ${f(i.remain)}</div>` : ''}</b></div>`).join('') : '<div class="sub">لا توجد فواتير.</div>'}</div>` +
+    `<div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
 }
 
-// إقفال الفترات: لا يمكن إضافة/تعديل/حذف قيد تاريخه ≤ تاريخ الإقفال (company.closedUntil)، ولا يغيّره إلا المدير العام
-function checkEntryLimit(user, newData, diff) {
-  if (user.role === 'admin' || !diff || !diff.journals) return null;
-  const max = normalizePermissions(user.permissions).maxEntry; if (!max) return null;
-  const find = (id) => (newData.journals || []).find((x, i) => keyOf(x, i) === id);
-  for (const id of [...diff.journals.added, ...diff.journals.changed]) {
-    const j = find(id); if (!j) continue;
-    const tot = (j.lines || []).reduce((t, l) => t + Number(l.debit || 0), 0);
-    if (tot > max + 0.005) return `مبلغ القيد ${id} (${Math.round(tot * 100) / 100}) يتجاوز الحد المسموح لك (${max}).`;
-  }
-  return null;
+let INVS = {}, CUR = '';
+function showInv(id) {
+  const v = INVS[id]; if (!v) return; const rem = Math.max(0, Math.round((v.total - v.paid) * 100) / 100);
+  const o = document.createElement('div'); o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9;overflow:auto;padding:14px';
+  o.innerHTML = `<div class="card" style="max-width:560px;margin:auto"><div style="display:flex;justify-content:space-between;align-items:center"><b>فاتورة ${esc(v.no)}</b><button id="ivX" style="background:#334155;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit">إغلاق</button></div><div class="sub">${esc(v.date)} • ${esc(CUR)}</div>
+    ${v.items.map(x => `<div class="row"><span>${esc(x.desc)}<div class="sub">${x.qty} × ${f(x.price)} + ضريبة ${f(x.vat)}</div></span><b>${f(x.total)}</b></div>`).join('')}
+    <div class="row"><span>الإجمالي قبل الضريبة</span><b>${f(v.subtotal)}</b></div><div class="row"><span>ضريبة القيمة المضافة</span><b>${f(v.vat)}</b></div><div class="row"><span><b>الإجمالي</b></span><b>${f(v.total)}</b></div>
+    <div class="row"><span>المدفوع</span><b>${f(v.paid)}</b></div><div class="row"><span>المتبقي</span><b class="${rem > 0 ? 'bad' : 'ok'}">${f(rem)}</b></div>${v.notes ? `<div class="sub" style="margin-top:8px">${esc(v.notes)}</div>` : ''}</div>`;
+  document.body.appendChild(o); o.onclick = e => { if (e.target === o || e.target.id === 'ivX') o.remove(); };
 }
-function checkClosedPeriod(oldData, newData, diff) {
-  const closed = String((oldData && oldData.company && oldData.company.closedUntil) || '');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(closed) || !diff.journals) return null;
-  const find = (arr, id) => (arr || []).find((x, i) => keyOf(x, i) === id);
-  const ids = [...diff.journals.added, ...diff.journals.changed, ...diff.journals.removed];
-  for (const id of ids) {
-    const o = find(oldData.journals, id), n = find(newData.journals, id);
-    for (const j of [o, n]) if (j && String(j.date || '') <= closed) return `الفترة مقفلة حتى ${closed}. لا يمكن إضافة أو تعديل أو حذف قيد بتاريخ ضمن الفترة المقفلة.`;
-  }
-  return null;
+let STAB = 'inv', LASTD = null;
+function setTab(t) { STAB = t; if (LASTD) renderStatement(LASTD); }
+function renderStatement(d) {
+  LASTD = d; const s = d.statement; INVS = s.invoices || {}; CUR = s.customer; document.getElementById('co').textContent = s.company || 'الميزان برو'; document.getElementById('asof').textContent = 'كشف حساب • ' + s.asOf;
+  const list = s.invList || Object.keys(INVS), pays = s.payList || [];
+  const tab = (k, t, n) => `<button onclick="setTab('${k}')" style="flex:1;padding:11px 6px;border:0;border-radius:10px;font:inherit;font-weight:700;color:#fff;background:${STAB === k ? '#2563eb' : '#1e293b'}">${t} (${n})</button>`;
+  const invRows = list.length ? list.map(id => { const v = INVS[id]; if (!v) return ''; const rem = Math.max(0, Math.round((v.total - v.paid) * 100) / 100); return `<div class="row" onclick="showInv('${esc(id)}')" style="cursor:pointer"><span>🧾 ${esc(v.no)}<div class="sub">${esc(v.date)} • المدفوع ${f(v.paid)}</div></span><b>${f(v.total)}<div class="sub ${rem > 0 ? 'bad' : 'ok'}">${rem > 0 ? 'متبقي ' + f(rem) : 'مسددة ✓'}</div></b></div>`; }).join('') : '<div class="sub">لا توجد فواتير.</div>';
+  const payRows = pays.length ? pays.map(p => `<div class="row"><span>${esc(p.desc || 'دفعة')}<div class="sub">${esc(p.date)}</div></span><b class="ok">${f(p.amount)}</b></div>`).join('') : '<div class="sub">لا توجد دفعات.</div>';
+  m.innerHTML = `<div class="card"><div class="k">${esc(s.customer)}</div><div class="sub">${s.balance > 0 ? 'المبلغ المتبقي المستحق عليكم' : s.balance < 0 ? 'رصيد دائن لكم' : 'لا يوجد رصيد'}</div><div class="v ${s.balance > 0 ? 'bad' : 'ok'}">${f(Math.abs(s.balance))}</div>
+    <div style="display:flex;gap:10px;margin-top:6px"><div class="sub" style="flex:1">إجمالي الفواتير<br><b style="color:var(--tx)">${f(s.totalInvoiced || 0)}</b></div><div class="sub" style="flex:1">إجمالي المدفوع<br><b style="color:var(--tx)">${f(s.totalPaid || 0)}</b></div></div></div>
+    <div style="display:flex;gap:8px;margin:14px 0">${tab('inv', 'فواتير', list.length)}${tab('pay', 'دفعات', pays.length)}</div>
+    <div class="card">${STAB === 'inv' ? invRows : payRows}</div>
+    <div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
 }
-// يحوّل فرق البيانات إلى تغييرات صفوف للجداول (upsert/delete لكل مجموعة) + القيم المفردة
-function buildChanges(newData, diff) {
-  const cols = {}, scalars = {}, scalarsDel = [];
-  for (const [k, d] of Object.entries(diff || {})) {
-    if (COLLECTIONS[k]) {
-      const na = Array.isArray(newData[k]) ? newData[k] : [];
-      const nm = new Map(na.map((x, i) => [keyOf(x, i), x]));
-      cols[k] = { upsert: [...d.added, ...d.changed].map(id => ({ key: id, data: nm.get(id) })), delete: d.removed };
-    } else if (newData[k] === undefined) scalarsDel.push(k);
-    else scalars[k] = newData[k];
-  }
-  return { cols, scalars, scalarsDel };
-}
-const closedChanged = (o, n) => String((o && o.company && o.company.closedUntil) || '') !== String((n && n.company && n.company.closedUntil) || '');
-const trimBefore = (v) => { try { const s = JSON.stringify(v); return s.length > 20000 ? { truncated: true } : v; } catch { return null; } };
-
-// مقارنة أرقام الإصدارات (1.2.10 > 1.2.9). غير الصالح أو الفارغ = 0.0.0
-const verParts = (v) => { const m = String(v || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/); return m ? [+m[1], +m[2], +m[3]] : [0, 0, 0]; };
-const verLess = (a, b) => { const x = verParts(a), y = verParts(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
-
-
-// ملخص المتابعة للجوال (قراءة فقط): يُحسب في الخادم ولا يُرسل منه إلا أرقام مختصرة
-function customerStatement(data, id) {
-  const c = (data.customers || []).find(x => x.id === id); if (!c) return null;
-  const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100; const code = c.accountCode;
-  const acc = (data.accounts || []).find(a => a.code === code);
-  const invByJe = {}; (data.invoices || []).forEach(i => { if (i.jeId && (i.customerId === id || (i.customerSnap && i.customerSnap.code === code))) invByJe[i.jeId] = i; });
-  let bal = r2(acc && acc.openingDebit || 0) - r2(acc && acc.openingCredit || 0); const rows = [];
-  if (bal) rows.push({ date: '', desc: 'رصيد افتتاحي', debit: bal > 0 ? bal : 0, credit: bal < 0 ? -bal : 0, balance: bal });
-  (data.journals || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date))).forEach(j => (j.lines || []).forEach(l => {
-    if (l.code !== code) return; const dd = r2(l.debit), cc = r2(l.credit); bal = r2(bal + dd - cc); const iv = invByJe[j.id]; rows.push({ date: j.date, desc: String(j.desc || l.note || '').slice(0, 120), debit: dd, credit: cc, balance: bal, inv: iv ? iv.id : '' });
-  }));
-  const allInv = Object.values(invByJe).sort((x, y) => String(y.date).localeCompare(String(x.date)) || String(y.no).localeCompare(String(x.no))).slice(0, 200);
-  const invoices = {}; const invList = [];
-  allInv.forEach(i => { const pays = Array.isArray(i.payments) ? i.payments.reduce((t, p) => t + Number(p.amount || 0), 0) : 0; invList.push(i.id); invoices[i.id] = { no: i.no, date: i.date, subtotal: r2(i.subtotal), vat: r2(i.vat), total: r2(i.total), paid: r2(pays), notes: String(i.notes || '').slice(0, 300), items: (i.items || []).slice(0, 100).map(x => ({ desc: String(x.desc || '').slice(0, 150), qty: Number(x.qty || 0), price: r2(x.price), net: r2(x.net), vat: r2(x.vat), total: r2(x.total) })) }; });
-  const payList = rows.filter(r => r.credit > 0 && r.date).map(r => ({ date: r.date, desc: r.desc, amount: r.credit })).reverse().slice(0, 300);
-  const totalInvoiced = r2(rows.reduce((t, r) => t + (r.inv ? r.debit : 0), 0)), totalPaid = r2(payList.reduce((t, x) => t + x.amount, 0));
-  return { customer: c.name, company: (data.company && data.company.name) || '', asOf: new Date().toISOString().slice(0, 10), balance: bal, rows: rows.slice(-300), invoices, invList, payList, totalInvoiced, totalPaid };
-}
-
-function viewSummary(data, nowMs) {
-  const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-  const today = new Date(nowMs + 3 * 3600e3).toISOString().slice(0, 10), ym = today.slice(0, 7), yr = today.slice(0, 4);
-  const bal = {}, accType = {}; (data.accounts || []).forEach(a => { accType[a.code] = a.type; });
-  let expMonth = 0, expYear = 0;
-  (data.journals || []).forEach(j => (j.lines || []).forEach(l => {
-    const b = bal[l.code] || (bal[l.code] = { d: 0, c: 0 }); b.d += Number(l.debit || 0); b.c += Number(l.credit || 0);
-    if (accType[l.code] === 'مصروفات') { const v = Number(l.debit || 0) - Number(l.credit || 0), d = String(j.date || ''); if (d.startsWith(ym)) expMonth += v; if (d.startsWith(yr)) expYear += v; }
-  }));
-  const net = (code) => { const b = bal[code]; return b ? b.d - b.c : 0; };
-  const sumPrefix = (p) => Object.keys(bal).filter(k => k.startsWith(p)).reduce((t, k) => t + net(k), 0);
-  const paid = (i) => Array.isArray(i.payments) ? i.payments.reduce((t, p) => t + Number(p.amount || 0), 0) : (i.payment && i.payment !== 'credit' ? Number(i.total || 0) : 0);
-  const remain = (i) => Math.max(0, r2(Number(i.total || 0) - paid(i)));
-  let salesMonth = 0, salesYear = 0, cntMonth = 0, recv = 0, overdue = 0; const byCust = {};
-  (data.invoices || []).forEach(i => {
-    const d = String(i.date || ''), sub = Number(i.subtotal || 0);
-    if (d.startsWith(ym)) { salesMonth += sub; cntMonth++; } if (d.startsWith(yr)) salesYear += sub;
-    const rem = remain(i); if (rem > 0) { recv += rem; const nm = (i.customerSnap && i.customerSnap.name) || 'عميل نقدي'; byCust[nm] = (byCust[nm] || 0) + rem; if ((new Date(today) - new Date(d)) / 864e5 > 30) overdue += rem; }
-  });
-  const pays = (data.suppliers || []).map(s => ({ name: s.name, amount: r2(-net(s.accountCode)) })).filter(x => x.amount > 0.004).sort((a, b) => b.amount - a.amount);
-  const recent = (data.invoices || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.no).localeCompare(String(a.no))).slice(0, 10).map(i => ({ no: i.no, date: i.date, customer: (i.customerSnap && i.customerSnap.name) || '', total: r2(i.total), remain: remain(i) }));
-  return {
-    asOf: today, company: (data.company && data.company.name) || '',
-    cash: r2(sumPrefix('1101')), bank: r2(sumPrefix('1102')),
-    salesMonth: r2(salesMonth), salesYear: r2(salesYear), invoicesMonth: cntMonth, expMonth: r2(expMonth), expYear: r2(expYear),
-    receivables: r2(recv), overdue: r2(overdue), payables: r2(pays.reduce((t, x) => t + x.amount, 0)),
-    vatNet: r2(-net('2102') - net('1105')), inventory: r2(net(Object.keys(bal).find(k => k === '1109') || '1109')),
-    topCustomers: Object.entries(byCust).map(([name, amount]) => ({ name, amount: r2(amount) })).sort((a, b) => b.amount - a.amount).slice(0, 8),
-    topSuppliers: pays.slice(0, 8), recent, reviews: (data.reviews || []).filter(r => r.status !== 'done').length
-  };
-}
-
-function createHandler({ store, mail, cfg = {}, now = () => Date.now() }) {
-  const bootstrapKey = cfg.bootstrapKey || '';
-  OWNER_CONTACT = cfg.ownerContact || '';
-
-  async function safeMail(subject, html, to) { try { await mail(subject, html, to); return true; } catch (e) { console.error('mail failed', e?.message || e); return false; } }
-
-  // بريد المستخدم الذي يصله الكود (المدير العام بلا بريد مسجل يستخدم بريد المالك)
-  const summarize = (diff) => Object.entries(diff).map(([k, d]) => d.scalar ? `${COLLECTIONS[k] || k}: تعديل` : `${COLLECTIONS[k] || k}: +${d.added.length} ~${d.changed.length} -${d.removed.length}`).join(' | ');
-  async function audit(user, kind, summary, diff, ip) {
+let entryShown = false;
+function renderEntry(d) {
+  if (entryShown) return; entryShown = true;
+  document.getElementById('co').textContent = d.company || 'الميزان برو'; document.getElementById('asof').textContent = 'إدخال سريع (يُحفظ كمسودة للاعتماد)';
+  const opt = a => a.map(x => `<option value="${esc(x.code)}">${esc(x.name)}</option>`).join('');
+  m.innerHTML = `<div class="card"><div class="k">نوع العملية</div><select id="eT" style="width:100%;padding:10px;font:inherit;margin:6px 0"><option value="expense">مصروف</option><option value="receipt">قبض / إيراد</option></select>
+    <div class="k">الحساب</div><select id="eA" style="width:100%;padding:10px;font:inherit;margin:6px 0"></select>
+    <div class="k">المبلغ</div><input id="eM" type="number" inputmode="decimal" min="0" step="0.01" style="width:100%;padding:10px;font:inherit;margin:6px 0">
+    <div class="k">البيان</div><input id="eD" maxlength="200" style="width:100%;padding:10px;font:inherit;margin:6px 0">
+    <button id="eS" style="width:100%;padding:12px;background:#1e3a8a;color:#fff;border:0;border-radius:10px;font-weight:700;margin-top:8px">إرسال للاعتماد</button><div id="eR" class="sub" style="margin-top:8px"></div></div>`;
+  const fill = () => { document.getElementById('eA').innerHTML = opt(document.getElementById('eT').value === 'expense' ? d.expenseAccounts : d.revenueAccounts); }; fill(); document.getElementById('eT').onchange = fill;
+  document.getElementById('eS').onclick = async () => {
+    const b = document.getElementById('eS'), r = document.getElementById('eR'); b.disabled = true;
     try {
-      if (!store.addAudit) return;
-      const details = {};
-      for (const [k, d] of Object.entries(diff || {})) details[k] = d.scalar ? { before: trimBefore(d.before) } : { added: d.added.slice(0, 50), removed: d.removed.slice(0, 50), changed: d.changed.slice(0, 50), before: trimBefore(d.before) };
-      await store.addAudit({ at: now(), username: user.username, kind, summary: String(summary).slice(0, 500), details, ip: ip || '' });
-    } catch (e) { console.error('audit failed', e?.message || e); }
-  }
-  const destOf = (u) => (u && (u.email || (u.role === 'admin' ? (cfg.ownerEmail || '') : ''))) || '';
-
-  async function checkRate(username, ip) {
-    const since = now() - WINDOW_MS;
-    const [u, i] = await Promise.all([
-      username ? store.countLog({ kind: 'fail', username, since }) : 0,
-      ip ? store.countLog({ kind: 'fail', ip, since }) : 0
-    ]);
-    return u >= MAX_FAILS_PER_USER || i >= MAX_FAILS_PER_IP;
-  }
-  async function verifyCredentials(username, password, ip, device) {
-    const user = username ? await store.getUserByName(username) : null;
-    // نفّذ التحقق دائماً لتقليل الفروق الزمنية بين "مستخدم غير موجود" و"كلمة مرور خاطئة"
-    const good = await verifyPassword(String(password || ''), user ? user.password_hash : 'pbkdf2$100000$00$00');
-    if (user && user.active && good) return { user };
-    await store.addLog({ kind: 'fail', username, ip, at: now() });
-    const recentAlert = await store.countLog({ kind: 'alert', username, since: now() - 60 * 1000 });
-    if (!recentAlert) {
-      await store.addLog({ kind: 'alert', username, ip, at: now() });
-      await safeMail('تنبيه: محاولة دخول فاشلة',
-        mailShell('محاولة دخول فاشلة', `<p>حاول شخص ما الدخول إلى البرنامج ببيانات غير صحيحة.</p>${mailRow('اسم المستخدم المُدخل', username || '(فارغ)')}${mailRow('السبب', user && !user.active ? 'الحساب موقوف' : 'اسم مستخدم أو كلمة مرور خاطئة')}${mailRow('الجهاز', device || '-')}${mailRow('عنوان IP', ip || '-')}${mailRow('الوقت', fmtTime(now()))}`));
-    }
-    return { error: fail(401, 'bad_credentials', 'اسم المستخدم أو كلمة المرور غير صحيحة.') };
-  }
-
-  async function authSession(body, ip) {
-    const token = String(body.token || '');
-    if (token.length < 32) return { error: fail(401, 'no_session', 'انتهت الجلسة، سجّل الدخول من جديد.') };
-    const th = await sha256Hex(token);
-    const s = await store.getSession(th);
-    if (!s || s.expires_at < now()) {
-      if (s) await store.deleteSession(th);
-      return { error: fail(401, 'no_session', 'انتهت الجلسة، سجّل الدخول من جديد.') };
-    }
-    const user = await store.getUserById(s.user_id);
-    if (!user || !user.active) {
-      await store.deleteSessionsByUser(s.user_id);
-      return { error: fail(401, 'no_session', 'تم إيقاف هذا الحساب أو حذفه.') };
-    }
-    if (now() - s.last_seen > 60 * 1000) await store.updateSession(th, { last_seen: now(), expires_at: now() + SESSION_TTL_MS, ip });
-    return { user, session: s, tokenHash: th };
-  }
-
-  const actions = {
-    async status() {
-      return ok({ needsSetup: (await store.countUsers()) === 0, codeTtl: CODE_TTL_MS / 1000, resendCooldown: RESEND_COOLDOWN_MS / 1000 });
-    },
-
-    // إنشاء المدير العام لأول مرة فقط
-    async bootstrap(body, ctx) {
-      if ((await store.countUsers()) > 0) return fail(403, 'already_setup', 'تم إعداد النظام من قبل.');
-      if (!bootstrapKey || !safeEqual(body.setupKey || '', bootstrapKey)) return fail(403, 'bad_setup_key', 'مفتاح الإعداد غير صحيح.');
-      const username = normUser(body.username), password = String(body.password || ''), fullName = String(body.fullName || '').trim() || 'المدير العام';
-      if (!/^[a-z0-9._-]{3,30}$/.test(username)) return fail(400, 'bad_username', 'اسم المستخدم: 3-30 حرفاً إنجليزياً صغيراً أو أرقاماً أو . _ -');
-      if (weakPw(password)) return fail(400, 'weak_password', PW_ERR);
-      const email = normalizeEmail(body.email);
-      if (!email) return fail(400, 'bad_email', EMAIL_ERR);
-      await store.insertUser({ username, full_name: fullName, email, permissions: {}, password_hash: await hashPassword(password), role: 'admin', active: true, created_at: now() });
-      await safeMail('تم إنشاء حساب المدير العام', mailShell('إعداد النظام', `<p>تم إنشاء حساب المدير العام.</p>${mailRow('اسم المستخدم', username)}${mailRow('الوقت', fmtTime(now()))}${mailRow('عنوان IP', ctx.ip || '-')}`));
-      return ok();
-    },
-
-    // صفحة المتابعة على الجوال (قراءة فقط) — برابط سري يصدره المدير العام
-    async view_data(body, ctx) {
-      const token = String(body.token || '');
-      if (token.length < 32 || token.length > 128) return fail(401, 'bad_link', 'الرابط غير صالح أو منتهي.');
-      if (await checkRate('', ctx.ip)) return fail(429, 'rate_limited', 'محاولات كثيرة. حاول بعد قليل.');
-      const link = await store.getViewLinkByHash(await sha256Hex(token));
-      if (!link || link.revoked || link.expires_at < now()) { await store.addLog({ kind: 'fail', username: 'view', ip: ctx.ip, at: now() }); return fail(401, 'bad_link', 'الرابط غير صالح أو منتهي.'); }
-      await store.touchViewLink(link.id, now());
-      const d = await store.getData();
-      if (link.kind === 'customer') {
-        const st = customerStatement(d.data || {}, link.ref);
-        if (!st) return fail(404, 'not_found', 'العميل غير موجود.');
-        return ok({ kind: 'customer', statement: st, label: link.label, expiresAt: link.expires_at });
-      }
-      if (link.kind === 'entry') {
-        const acc = (d.data && d.data.accounts) || [], pick = (t) => acc.filter(a => !a.isGroup && a.type === t).map(a => ({ code: a.code, name: a.name }));
-        return ok({ kind: 'entry', company: (d.data && d.data.company && d.data.company.name) || '', expenseAccounts: pick('مصروفات'), revenueAccounts: pick('إيرادات'), label: link.label, expiresAt: link.expires_at });
-      }
-      if (link.kind === 'driver') return ok({ kind: 'driver', company: (d.data && d.data.company && d.data.company.name) || '', vehicles: ((d.data && d.data.vehicles) || []).map(v => ({ id: v.id, plate: v.plate })), label: link.label, expiresAt: link.expires_at });
-      return ok({ kind: 'summary', summary: viewSummary(d.data || {}, now()), label: link.label, expiresAt: link.expires_at });
-    },
-    // رابط الإدخال من الجوال: يُنشئ مسودة قيد فقط (لا ترحيل) ويعتمدها المدير من البرنامج
-    async view_submit(body, ctx) {
-      const token = String(body.token || '');
-      if (token.length < 32 || token.length > 128) return fail(401, 'bad_link', 'الرابط غير صالح أو منتهي.');
-      if (await checkRate('', ctx.ip)) return fail(429, 'rate_limited', 'محاولات كثيرة. حاول بعد قليل.');
-      const link = await store.getViewLinkByHash(await sha256Hex(token));
-      if (!link || link.revoked || link.expires_at < now() || !['entry', 'driver'].includes(link.kind)) { await store.addLog({ kind: 'fail', username: 'view', ip: ctx.ip, at: now() }); return fail(401, 'bad_link', 'الرابط غير صالح أو منتهي.'); }
-      if (body.type === 'trip') {
-        if (link.kind !== 'driver') return fail(401, 'bad_link', 'الرابط غير صالح أو منتهي.');
-        const num = (v) => { const n = Math.round(Number(v || 0) * 100) / 100; return n >= 0 && n <= 50000 ? n : NaN; };
-        const km = num(body.km), fuel = num(body.fuel), tolls = num(body.tolls), other = num(body.other);
-        const from = String(body.from || '').trim().slice(0, 60), to = String(body.to || '').trim().slice(0, 60);
-        if ([km, fuel, tolls, other].some(Number.isNaN) || !from || !to) return fail(400, 'bad_trip', 'أكمل بيانات الرحلة (من/إلى) وتأكد من الأرقام.');
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const cur = await store.getData(); const data = cur.data || {}; const trips = data.trips || [];
-          if (trips.filter(x => x.fromMobile && !x.reviewed).length >= 300) return fail(429, 'too_many', 'عدد الرحلات المعلّقة كبير. اطلب من المحاسب مراجعتها.');
-          const veh = (data.vehicles || []).find(v => v.id === String(body.vehicleId || ''));
-          const trip = { id: 'TRP-M' + now(), date: new Date(now() + 3 * 3600e3).toISOString().slice(0, 10), from, to, km, fuel, tolls, other, driverPay: 0, revenue: 0, vehicleId: veh ? veh.id : '', driverId: '', customerId: '', note: String(body.note || '').trim().slice(0, 200) + ' (السائق: ' + link.label + ')', fromMobile: true, byLabel: link.label };
-          const nd = { ...data, trips: [...trips, trip] }; const diff = diffData(data, nd);
-          const r = await store.saveData(cur.version, nd, 'mobile:' + link.label, buildChanges(nd, diff));
-          if (r.ok) { await store.touchViewLink(link.id, now()); return ok({ id: trip.id }); }
-        }
-        return fail(409, 'conflict', 'تعذر الحفظ الآن، حاول مرة أخرى.');
-      }
-      if (link.kind !== 'entry') return fail(401, 'bad_link', 'الرابط غير صالح أو منتهي.');
-      const type = body.type === 'receipt' ? 'receipt' : body.type === 'expense' ? 'expense' : '';
-      const amount = Math.round(Number(body.amount) * 100) / 100, desc = String(body.desc || '').trim().slice(0, 200);
-      if (!type) return fail(400, 'bad_type', 'نوع غير صالح.');
-      if (!(amount > 0 && amount <= 50000)) return fail(400, 'bad_amount', 'المبلغ يجب أن يكون بين 0.01 و 50,000.');
-      if (!desc) return fail(400, 'bad_desc', 'اكتب البيان.');
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const cur = await store.getData(); const data = cur.data || {}; const accs = data.accounts || [];
-        const cash = accs.find(a => !a.isGroup && a.type === 'أصول' && String(a.code).startsWith('1101'));
-        const other = accs.find(a => a.code === String(body.account || '') && !a.isGroup && a.type === (type === 'expense' ? 'مصروفات' : 'إيرادات'));
-        if (!cash) return fail(400, 'no_cash', 'لا يوجد حساب صندوق.');
-        if (!other) return fail(400, 'bad_account', 'اختر حساباً صحيحاً.');
-        const drafts = data.draftJournals || [];
-        if (drafts.filter(x => x.fromMobile).length >= 100) return fail(429, 'too_many', 'عدد المسودات المعلّقة كبير. اطلب من المحاسب اعتمادها أولاً.');
-        const date = new Date(now() + 3 * 3600e3).toISOString().slice(0, 10);
-        const dr = type === 'expense' ? other : cash, cr = type === 'expense' ? cash : other;
-        const draft = { id: 'JE-M' + now(), date, desc: (type === 'expense' ? 'مصروف من الجوال: ' : 'قبض من الجوال: ') + desc, lines: [{ code: dr.code, debit: amount, credit: 0, note: desc }, { code: cr.code, debit: 0, credit: amount, note: desc }], attachments: [], by: 'mobile:' + link.label, createdAt: new Date(now()).toISOString(), fromMobile: true };
-        const nd = { ...data, draftJournals: [...drafts, draft] }; const diff = diffData(data, nd);
-        const r = await store.saveData(cur.version, nd, 'mobile:' + link.label, buildChanges(nd, diff));
-        if (r.ok) { await store.touchViewLink(link.id, now()); await store.addLog({ kind: 'audit', username: 'mobile:' + link.label, ip: ctx.ip, at: now() }).catch(() => {}); return ok({ id: draft.id }); }
-      }
-      return fail(409, 'conflict', 'تعذر الحفظ الآن، حاول مرة أخرى.');
-    },
-    // التقرير الدوري بالبريد: يُستدعى من pg_cron بسرّ مشترك
-    async digest_run(body, ctx) {
-      if (!cfg.digestSecret || String(body.secret || '') !== cfg.digestSecret) return fail(401, 'bad_secret', 'غير مصرّح.');
-      const d = (await store.getData()).data || {}; const mode = (d.company && d.company.digest) || 'off';
-      const dow = new Date(now() + 3 * 3600e3).getUTCDay();
-      if (mode === 'off' || (mode === 'weekly' && dow !== 0 && !body.force)) return ok({ sent: false, mode });
-      const to = (d.company && d.company.digestEmail) || cfg.ownerEmail || ''; if (!to) return fail(400, 'no_email', 'لا يوجد بريد للمستلم.');
-      const sm = viewSummary(d, now()), today = sm.asOf, f = (n) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-      const dd = (x) => x ? Math.ceil((new Date(x + 'T00:00:00Z') - new Date(today + 'T00:00:00Z')) / 864e5) : null;
-      const exp = []; (d.vehicles || []).forEach(v => [['istimara', 'استمارة'], ['insurance', 'تأمين'], ['inspection', 'فحص']].forEach(([k, n]) => { const x = dd(v[k]); if (x !== null && x <= 30) exp.push(`${v.plate}: ${n} ${x < 0 ? 'منتهية' : 'خلال ' + x + ' يوم'}`); }));
-      (d.employees || []).forEach(e => { const x = dd(e.iqamaExpiry); if (e.active !== false && x !== null && x <= 30) exp.push(`${e.name}: إقامة ${x < 0 ? 'منتهية' : 'خلال ' + x + ' يوم'}`); });
-      const html = mailShell(mode === 'weekly' ? 'التقرير الأسبوعي' : 'التقرير اليومي', `<p>${esc(sm.company)} — ${esc(today)}</p><ul style="line-height:2"><li>النقد والبنك: <b>${f(sm.cash + sm.bank)}</b></li><li>مبيعات الشهر: <b>${f(sm.salesMonth)}</b> (${sm.invoicesMonth} فاتورة)</li><li>مصروفات الشهر: <b>${f(sm.expMonth)}</b></li><li>ذمم العملاء: <b>${f(sm.receivables)}</b> — متأخر أكثر من 30 يوماً: <b style="color:#b91c1c">${f(sm.overdue)}</b></li><li>مستحقات الموردين: <b>${f(sm.payables)}</b></li><li>مسودات بانتظار الاعتماد: <b>${(d.draftJournals || []).length}</b></li></ul>${exp.length ? '<p><b>وثائق تنتهي قريباً:</b></p><ul>' + exp.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' : ''}`);
-      const okm = await safeMail((mode === 'weekly' ? 'التقرير الأسبوعي' : 'التقرير اليومي') + ' — الميزان برو', html, to);
-      return okm ? ok({ sent: true }) : fail(502, 'mail_failed', 'تعذر الإرسال.');
-    },
-
-    // تنبيه انتهاء الوثائق: يُرسل فقط عند وصول وثيقة إلى 60/30/7/0 أيام
-    async expiry_run(body, ctx) {
-      if (!cfg.digestSecret || String(body.secret || '') !== cfg.digestSecret) return fail(401, 'bad_secret', 'غير مصرّح.');
-      const d = (await store.getData()).data || {}; const today = new Date(now() + 3 * 3600e3).toISOString().slice(0, 10);
-      const dd = (x) => x ? Math.ceil((new Date(x + 'T00:00:00Z') - new Date(today + 'T00:00:00Z')) / 864e5) : null, hit = (x) => x !== null && [60, 30, 7, 0].includes(x) || (x !== null && x < 0 && x % 7 === 0);
-      const items = [];
-      (d.vehicles || []).forEach(v => [['istimara', 'استمارة'], ['insurance', 'تأمين'], ['inspection', 'فحص دوري']].forEach(([k, n]) => { const x = dd(v[k]); if (hit(x)) items.push(`${v.plate}: ${n} ${x <= 0 ? (x === 0 ? 'تنتهي اليوم' : 'منتهية منذ ' + (-x) + ' يوم') : 'خلال ' + x + ' يوم'}`); }));
-      (d.employees || []).forEach(e => { const x = dd(e.iqamaExpiry); if (e.active !== false && hit(x)) items.push(`${e.name}: إقامة ${x <= 0 ? (x === 0 ? 'تنتهي اليوم' : 'منتهية منذ ' + (-x) + ' يوم') : 'خلال ' + x + ' يوم'}`); });
-      if (!items.length) return ok({ sent: false });
-      const to = (d.company && d.company.digestEmail) || cfg.ownerEmail || ''; if (!to) return fail(400, 'no_email', 'لا يوجد بريد للمستلم.');
-      const okm = await safeMail('تنبيه انتهاء وثائق — الميزان برو', mailShell('تنبيه انتهاء وثائق', '<ul>' + items.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>'), to);
-      return okm ? ok({ sent: true, count: items.length }) : fail(502, 'mail_failed', 'تعذر الإرسال.');
-    },
-
-    // الخطوة 1: المستخدم وكلمة المرور صحيحان -> طلب موافقة يصل لإيميل المالك
-    async request_login(body, ctx) {
-      const username = normUser(body.username);
-      if (!username || !body.password) return fail(400, 'missing', 'أدخل اسم المستخدم وكلمة المرور.');
-      if (await checkRate(username, ctx.ip)) return fail(429, 'rate_limited', 'محاولات كثيرة. حاول بعد 15 دقيقة.');
-      const v = await verifyCredentials(username, body.password, ctx.ip, body.device);
-      if (v.error) return v.error;
-      if (!destOf(v.user)) return fail(400, 'no_email', 'لا يوجد بريد إلكتروني مسجل لحسابك. اطلب من المدير العام إضافته.');
-      if (await store.countLog({ kind: 'request', username, since: now() - 10 * 60 * 1000 }) >= MAX_REQUESTS_PER_WINDOW)
-        return fail(429, 'too_many_requests', 'تم تجاوز عدد طلبات الدخول. حاول بعد قليل.');
-      await store.addLog({ kind: 'request', username, ip: ctx.ip, at: now() });
-      await store.deleteLoginRequestsByUser(v.user.id);
-      const pollToken = randomHex(24);
-      const r = await startApproval(v.user, { poll_hash: await sha256Hex(pollToken), device: String(body.device || '').slice(0, 120), ip: ctx.ip || '' });
-      if (!r.sent) { await store.deleteLoginRequestsByUser(v.user.id); return fail(502, 'mail_failed', 'تعذر إرسال طلب الموافقة إلى المالك. تحقق من إعدادات الإرسال في الخادم.'); }
-      return ok({ requestId: r.id, pollToken, approvalTtl: APPROVAL_TTL_MS / 1000, emailMask: maskEmail(destOf(v.user)), ownerMask: maskEmail(cfg.ownerEmail || '') });
-    },
-
-    // يسأل جهاز المستخدم عن قرار المالك (موافقة / رفض) وحالة الكود
-    async login_status(body) {
-      const r = await getRequest(body);
-      if (r.error) return r.error;
-      const q = r.req;
-      let status = q.status;
-      if (status === 'pending' && now() > q.expires_at) status = 'expired';
-      const user = await store.getUserById(q.user_id);
-      return ok({
-        status, delivery: q.delivery || '', emailMask: maskEmail(destOf(user)), ownerMask: maskEmail(cfg.ownerEmail || ''),
-        codeExpiresIn: status === 'approved' ? Math.max(0, Math.ceil((q.code_expires_at - now()) / 1000)) : 0,
-        cooldown: status === 'approved' ? Math.max(0, Math.ceil((q.code_sent_at + RESEND_COOLDOWN_MS - now()) / 1000)) : 0
-      });
-    },
-
-    // إعادة إرسال الكود إلى بريد المستخدم
-    async resend_approval(body, ctx) {
-      const r = await getRequest(body);
-      if (r.error) return r.error;
-      const q = r.req;
-      if (q.status !== 'pending') return fail(400, 'not_pending', 'الطلب لم يعد بانتظار الموافقة.');
-      if (now() > q.expires_at) return fail(400, 'approval_expired', 'انتهت مهلة الطلب. اطلب الدخول من جديد.');
-      const wait = q.created_at + 60 * 1000 - now();
-      if (wait > 0) return fail(429, 'cooldown', `انتظر ${Math.ceil(wait / 1000)} ثانية قبل إعادة إرسال رسالة الموافقة.`, { retryAfter: Math.ceil(wait / 1000) });
-      const user = await store.getUserById(q.user_id);
-      if (!user || !user.active) return fail(401, 'bad_credentials', 'الحساب غير متاح.');
-      const s = await startApproval(user, { id: q.id });
-      if (!s.sent) return fail(502, 'mail_failed', 'تعذر إرسال رسالة الموافقة إلى المالك. تحقق من إعدادات الإرسال في الخادم.');
-      return ok({ ownerMask: maskEmail(cfg.ownerEmail || ''), approvalTtl: APPROVAL_TTL_MS / 1000 });
-    },
-
-    async resend_code(body, ctx) {
-      const r = await getRequest(body);
-      if (r.error) return r.error;
-      const q = r.req;
-      if (q.status !== 'approved') return fail(400, 'not_approved', 'لم تتم الموافقة على الدخول بعد.');
-      if (now() > q.approved_at + APPROVAL_VALID_FOR_RESEND_MS) return fail(400, 'approval_expired', 'انتهت صلاحية الموافقة. اطلب الدخول من جديد.');
-      const wait = q.code_sent_at + RESEND_COOLDOWN_MS - now();
-      if (wait > 0) return fail(429, 'cooldown', `انتظر ${Math.ceil(wait / 1000)} ثانية قبل إعادة الإرسال.`, { retryAfter: Math.ceil(wait / 1000) });
-      const user = await store.getUserById(q.user_id);
-      if (!user || !user.active) return fail(401, 'bad_credentials', 'الحساب غير متاح.');
-      const to = destOf(user);
-      if (!to) return fail(400, 'no_email', 'لا يوجد بريد مسجل لحسابك.');
-      const code = randomCode();
-      if (!(await safeMail('كود الدخول إلى الميزان برو', codeMail(code), to))) return fail(502, 'mail_failed', 'تعذر إرسال الكود إلى بريدك. حاول لاحقاً.');
-      await store.updateLoginRequest(q.id, { code_hash: await sha256Hex(q.id + ':' + code), code_expires_at: now() + CODE_TTL_MS, code_sent_at: now(), code_attempts: 0 });
-      return ok({ status: 'approved', codeExpiresIn: CODE_TTL_MS / 1000, cooldown: RESEND_COOLDOWN_MS / 1000 });
-    },
-
-    // الخطوة 2: إدخال الكود الواصل على بريد المستخدم
-    async verify_code(body, ctx) {
-      const code = String(body.code || '').replace(/\D/g, '');
-      if (code.length !== 6) return fail(400, 'missing', 'أدخل الكود المكوّن من 6 أرقام.');
-      const r = await getRequest(body);
-      if (r.error) return r.error;
-      const q = r.req;
-      const user = await store.getUserById(q.user_id);
-      if (!user || !user.active) return fail(401, 'bad_credentials', 'الحساب غير متاح.');
-      if (await checkRate(user.username, ctx.ip)) return fail(429, 'rate_limited', 'محاولات كثيرة. حاول بعد 15 دقيقة.');
-      if (q.status !== 'approved' || !q.code_hash) return fail(400, 'no_code', 'لم يتم إرسال كود بعد.');
-      if (now() > q.code_expires_at) return fail(400, 'code_expired', 'انتهت صلاحية الكود. اطلب كوداً جديداً.');
-      if (q.code_attempts >= MAX_CODE_ATTEMPTS) { await store.updateLoginRequest(q.id, { code_hash: '' }); return fail(429, 'code_locked', 'تجاوزت عدد المحاولات. اطلب كوداً جديداً.'); }
-      if (!safeEqual(await sha256Hex(q.id + ':' + code), q.code_hash)) {
-        await store.updateLoginRequest(q.id, { code_attempts: q.code_attempts + 1 });
-        await store.addLog({ kind: 'fail', username: user.username, ip: ctx.ip, at: now() });
-        return fail(400, 'bad_code', 'الكود غير صحيح.');
-      }
-      await store.updateLoginRequest(q.id, { status: 'used', code_hash: '' });
-      const token = randomHex(32);
-      await store.insertSession({ user_id: user.id, token_hash: await sha256Hex(token), device: q.device || '', ip: ctx.ip || '', created_at: now(), last_seen: now(), expires_at: now() + SESSION_TTL_MS });
-      await store.updateUser(user.id, { last_login: now() });
-      await safeMail('تم تسجيل دخول', mailShell('تسجيل دخول ناجح', `${mailRow('المستخدم', `${user.full_name || ''} (${user.username})`)}${mailRow('الجهاز', q.device || '-')}${mailRow('عنوان IP', ctx.ip || '-')}${mailRow('الوقت', fmtTime(now()))}`));
-      return ok({ token, user: publicUser(user), sessionHours: SESSION_TTL_MS / 3600000 });
-    }
+      const x = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_submit', token, type: document.getElementById('eT').value, account: document.getElementById('eA').value, amount: document.getElementById('eM').value, desc: document.getElementById('eD').value }) });
+      const j = await x.json();
+      if (j.ok) { r.innerHTML = '<b class="ok">✔ تم الإرسال. سيعتمده المحاسب في البرنامج.</b>'; document.getElementById('eM').value = ''; document.getElementById('eD').value = ''; } else r.innerHTML = '<b class="bad">' + esc(j.message || 'تعذر الإرسال') + '</b>';
+    } catch (e) { r.innerHTML = '<b class="bad">تعذر الاتصال.</b>'; } finally { b.disabled = false; }
   };
+}
 
-  // ---- مساعدات تدفق الموافقة ----
-  const codeMail = (code) => mailShell('كود الدخول', `<p>كود الدخول إلى الميزان برو:</p><div style="text-align:center;margin:14px 0"><span style="display:inline-block;font-size:30px;letter-spacing:8px;font-weight:bold;background:#eff6ff;color:#1e3a8a;padding:10px 22px;border-radius:10px;direction:ltr">${esc(code)}</span></div><p style="color:#b45309;font-size:12px">صالح لمدة دقيقتين فقط. لا تشاركه مع أي شخص. إن لم تطلب الدخول فتجاهل هذه الرسالة.</p>`);
-  async function getRequest(body) {
-    const id = String(body.requestId || '');
-    const q = id ? await store.getLoginRequest(id) : null;
-    if (!q || !body.pollToken || !safeEqual(await sha256Hex(String(body.pollToken)), q.poll_hash)) return { error: fail(404, 'not_found', 'طلب الدخول غير موجود. ابدأ من جديد.') };
-    return { req: q };
-  }
-  // ينشئ (أو يجدّد) طلب موافقة ويرسل للمالك رابطي الموافقة والرفض
-  async function startApproval(user, base) {
-    const approveTok = randomHex(24), rejectTok = randomHex(24);
-    const fields = { user_id: user.id, status: 'pending', approve_hash: await sha256Hex(approveTok), reject_hash: await sha256Hex(rejectTok), expires_at: now() + APPROVAL_TTL_MS, created_at: now(), code_hash: '', code_attempts: 0, delivery: '' };
-    let id = base.id;
-    if (id) await store.updateLoginRequest(id, fields);
-    else id = await store.insertLoginRequest({ ...fields, ...base });
-    const device = base.device || (id && (await store.getLoginRequest(id)).device) || '-';
-    const ip = base.ip || (await store.getLoginRequest(id)).ip || '-';
-    const link = (a, t) => `${cfg.publicUrl || ''}?a=${a}&t=${t}`;
-    const btn = (href, label, color) => `<a href="${href}" style="display:inline-block;background:${color};color:#fff;text-decoration:none;padding:10px 26px;border-radius:8px;font-weight:bold;margin:4px">${label}</a>`;
-    const sent = await safeMail(`طلب دخول: ${user.full_name || user.username}`,
-      mailShell('طلب دخول للبرنامج', `<p>يطلب المستخدم الدخول إلى الميزان برو. هل توافق؟</p>
-        ${mailRow('المستخدم', `${user.full_name || ''} (${user.username})`)}${mailRow('الصلاحية', user.role === 'admin' ? 'المدير العام' : 'مستخدم')}${mailRow('بريد المستخدم', destOf(user) || '-')}${mailRow('الجهاز', device)}${mailRow('عنوان IP', ip)}${mailRow('الوقت', fmtTime(now()))}
-        <div style="text-align:center;margin:16px 0">${btn(link('approve', approveTok), '✔ موافقة وإرسال الكود', '#047857')}${btn(link('reject', rejectTok), '✖ رفض', '#b91c1c')}</div>
-        <p style="color:#b45309;font-size:12px">الرابط صالح 10 دقائق. عند الموافقة يصل الكود إلى بريد المستخدم المسجل فقط. إن لم تكن تعرف هذا الطلب فاضغط «رفض».</p>`));
-    return { id, sent };
-  }
-
-  // رابط الموافقة/الرفض الذي يضغطه المالك من الإيميل (GET)
-  async function decide(kind, token) {
-    const text = (status, t) => ({ status, text: t });
-    const h = await sha256Hex(String(token || ''));
-    const q = await store.getLoginRequestByActionHash(h);
-    if (!q) return text(404, 'الرابط غير صالح أو انتهت صلاحيته.');
-    if (q.status !== 'pending') return text(409, 'تم اتخاذ قرار بشأن هذا الطلب من قبل.');
-    if (now() > q.expires_at) { await store.updateLoginRequest(q.id, { status: 'expired' }); return text(410, 'انتهت مهلة هذا الطلب.'); }
-    const isApprove = safeEqual(h, q.approve_hash) && kind === 'approve';
-    const isReject = safeEqual(h, q.reject_hash) && kind === 'reject';
-    if (!isApprove && !isReject) return text(400, 'رابط غير صالح.');
-    const user = await store.getUserById(q.user_id);
-    if (isReject || !user || !user.active) { await store.updateLoginRequest(q.id, { status: 'rejected', approve_hash: '', reject_hash: '' }); return text(200, 'تم رفض طلب الدخول.'); }
-    const to = destOf(user);
-    if (!to) return text(400, 'لا يوجد بريد مسجل لهذا المستخدم. أضف بريده من الإعدادات ثم اطلب الدخول من جديد.');
-    const code = randomCode();
-    if (!(await safeMail('كود الدخول إلى الميزان برو', codeMail(code), to))) return text(502, 'تعذر إرسال الكود إلى بريد المستخدم. اضغط الرابط مرة أخرى بعد قليل.');
-    await store.updateLoginRequest(q.id, { status: 'approved', approved_at: now(), approve_hash: '', reject_hash: '', code_hash: await sha256Hex(q.id + ':' + code), code_expires_at: now() + CODE_TTL_MS, code_sent_at: now(), code_attempts: 0, delivery: 'email' });
-    return text(200, `تمت الموافقة، وتم إرسال كود الدخول إلى بريد ${user.full_name || user.username} (${maskEmail(to)}).`);
-  }
-
-  const authed = {
-    async me(body, ctx, a) { return ok({ user: publicUser(a.user) }); },
-    async logout(body, ctx, a) { await store.deleteSession(a.tokenHash); return ok(); },
-    async sync_status(body, ctx, a) { const m = await store.getDataMeta(); return ok({ version: m.version, updatedBy: m.updated_by, user: publicUser(a.user) }); },
-    async get_data(body, ctx, a) { const d = await store.getData(); return ok({ version: d.version, data: d.data, updatedBy: d.updated_by }); },
-    async save_data(body, ctx, a) {
-      const data = body.data;
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return fail(400, 'bad_data', 'بيانات غير صالحة.');
-      const base = Number.isInteger(body.baseVersion) ? body.baseVersion : -1;
-      const cur0 = await store.getData();
-      const diff = (cur0.version === base && cur0.data) ? diffData(cur0.data, data) : null;
-      if (diff) {
-        let denied = guardChanges(a.user, diff);
-        if (!denied && a.user.role !== 'admin' && closedChanged(cur0.data, data)) denied = 'إقفال الفترات للمدير العام فقط.';
-        if (!denied) denied = checkClosedPeriod(cur0.data, data, diff);
-        if (!denied) denied = checkEntryLimit(a.user, data, diff);
-        if (denied) { await audit(a.user, 'denied', denied, {}, ctx.ip); return fail(403, 'forbidden_change', denied); }
-      }
-      const r = await store.saveData(base, data, a.user.username, diff ? buildChanges(data, diff) : null);
-      if (r.ok) {
-        if (diff && Object.keys(diff).length) await audit(a.user, 'save', summarize(diff), diff, ctx.ip);
-        return ok({ version: r.version });
-      }
-      const cur = await store.getData();
-      return { status: 409, body: { ok: false, error: 'conflict', message: 'تم تعديل البيانات من جهاز آخر.', version: cur.version, data: cur.data } };
-    },
-
-    // ---- إدارة المستخدمين: المدير العام فقط ----
-    async users_list(body, ctx, a) { return ok({ users: (await store.listUsers()).map(publicUser) }); },
-    async user_create(body, ctx, a) {
-      const username = normUser(body.username), password = String(body.password || ''), fullName = String(body.fullName || '').trim();
-      if (!/^[a-z0-9._-]{3,30}$/.test(username)) return fail(400, 'bad_username', 'اسم المستخدم: 3-30 حرفاً إنجليزياً صغيراً أو أرقاماً أو . _ -');
-      if (weakPw(password)) return fail(400, 'weak_password', PW_ERR);
-      if (!fullName) return fail(400, 'missing', 'أدخل الاسم الكامل.');
-      const email = normalizeEmail(body.email);
-      if (!email) return fail(400, 'bad_email', EMAIL_ERR);
-      if (await store.getUserByName(username)) return fail(409, 'exists', 'اسم المستخدم موجود من قبل.');
-      await audit(a.user, 'user', `إنشاء مستخدم ${username}`, {}, ctx.ip);
-      await store.insertUser({ username, full_name: fullName, email, permissions: normalizePermissions(body.permissions || defaultPermissions()), password_hash: await hashPassword(password), role: 'user', active: true, created_at: now() });
-      return ok({ users: (await store.listUsers()).map(publicUser) });
-    },
-    async user_update(body, ctx, a) {
-      const u = await store.getUserById(String(body.id || ''));
-      if (!u) return fail(404, 'not_found', 'المستخدم غير موجود.');
-      const patch = {};
-      if (typeof body.fullName === 'string' && body.fullName.trim()) patch.full_name = body.fullName.trim();
-      if (typeof body.password === 'string' && body.password) {
-        if (weakPw(body.password)) return fail(400, 'weak_password', PW_ERR);
-        patch.password_hash = await hashPassword(body.password);
-      }
-      if (typeof body.email === 'string') {
-        const em = normalizeEmail(body.email);
-        if (!em) return fail(400, 'bad_email', EMAIL_ERR);
-        patch.email = em;
-      }
-      if (body.permissions && typeof body.permissions === 'object') {
-        if (u.role === 'admin') return fail(400, 'admin_protected', 'المدير العام لديه كل الصلاحيات.');
-        patch.permissions = normalizePermissions(body.permissions);
-      }
-      if (typeof body.active === 'boolean') {
-        if (u.role === 'admin' && !body.active) return fail(400, 'admin_protected', 'لا يمكن إيقاف المدير العام.');
-        patch.active = body.active;
-      }
-      if (typeof body.username === 'string' && body.username.trim()) {
-        const nu = normUser(body.username);
-        if (!/^[a-z0-9._-]{3,30}$/.test(nu)) return fail(400, 'bad_username', 'اسم المستخدم غير صالح.');
-        const other = await store.getUserByName(nu);
-        if (other && other.id !== u.id) return fail(409, 'exists', 'اسم المستخدم موجود من قبل.');
-        patch.username = nu;
-      }
-      if (!Object.keys(patch).length) return fail(400, 'nothing', 'لا يوجد تغيير.');
-      await audit(a.user, 'user', `تعديل المستخدم ${u.username}: ` + Object.keys(patch).map(k => k === 'password_hash' ? 'كلمة المرور' : k).join('، '), {}, ctx.ip);
-      await store.updateUser(u.id, patch);
-      // تغيير كلمة المرور أو الإيقاف يُنهي جلسات هذا المستخدم فوراً على كل الأجهزة
-      if (patch.password_hash || patch.active === false) { await store.deleteSessionsByUser(u.id); await store.deleteLoginRequestsByUser(u.id); }
-      return ok({ users: (await store.listUsers()).map(publicUser) });
-    },
-    async user_delete(body, ctx, a) {
-      const u = await store.getUserById(String(body.id || ''));
-      if (!u) return fail(404, 'not_found', 'المستخدم غير موجود.');
-      if (u.role === 'admin') return fail(400, 'admin_protected', 'لا يمكن حذف المدير العام.');
-      await audit(a.user, 'user', `حذف المستخدم ${u.username}`, {}, ctx.ip);
-      await store.deleteUser(u.id);
-      return ok({ users: (await store.listUsers()).map(publicUser) });
-    },
-    async view_link_create(body, ctx, a) {
-      const label = String(body.label || '').trim().slice(0, 60) || 'رابط متابعة';
-      const days = Math.min(365, Math.max(1, parseInt(body.days, 10) || 90));
-      const token = randomHex(32);
-      const kind = ['customer', 'entry', 'driver'].includes(body.kind) ? body.kind : 'summary', ref = kind === 'customer' ? String(body.ref || '').slice(0, 80) : '';
-      if (kind === 'customer' && !ref) return fail(400, 'bad_ref', 'اختر العميل.');
-      await store.insertViewLink({ label, token_hash: await sha256Hex(token), created_at: now(), expires_at: now() + days * 86400000, created_by: a.user.username, kind, ref });
-      await audit(a.user, 'user', `إنشاء رابط متابعة للجوال «${label}» (${days} يوماً)`, {}, ctx.ip);
-      return ok({ token, days });
-    },
-    async view_link_list(body, ctx, a) {
-      return ok({ links: (await store.listViewLinks()).map(l => ({ id: l.id, label: l.label, createdAt: l.created_at, expiresAt: l.expires_at, revoked: !!l.revoked, lastUsed: l.last_used || 0, createdBy: l.created_by, kind: l.kind || 'summary', ref: l.ref || '' })) });
-    },
-    async backup_list(body, ctx, a) { return ok({ backups: (await store.listBackups()).map(b => ({ id: b.id, at: b.at, version: b.version, bytes: b.bytes, kind: b.kind })) }); },
-    async backup_now(body, ctx, a) { await store.runBackup('manual'); await audit(a.user, 'user', 'نسخة احتياطية سحابية يدوية', {}, ctx.ip); return ok({ backups: (await store.listBackups()).map(b => ({ id: b.id, at: b.at, version: b.version, bytes: b.bytes, kind: b.kind })) }); },
-    async backup_get(body, ctx, a) {
-      const b = await store.getBackup(String(body.id || '')); if (!b) return fail(404, 'not_found', 'النسخة غير موجودة.');
-      await audit(a.user, 'user', 'تنزيل نسخة احتياطية سحابية', {}, ctx.ip); return ok({ at: b.at, data: b.data });
-    },
-    async view_link_update(body, ctx, a) {
-      const days = parseInt(body.days, 10);
-      if (!(days >= 1 && days <= 365)) return fail(400, 'bad_days', 'المدة من 1 إلى 365 يوماً.');
-      const id = String(body.id || '');
-      await store.setViewLinkExpiry(id, now() + days * 86400000);
-      await audit(a.user, 'user', `تعديل مدة رابط متابعة للجوال إلى ${days} يوماً من اليوم`, {}, ctx.ip);
-      return ok({ days });
-    },
-    async view_link_revoke(body, ctx, a) {
-      await store.revokeViewLink(String(body.id || '')); await audit(a.user, 'user', 'إلغاء رابط متابعة للجوال', {}, ctx.ip); return ok();
-    },
-    async audit_list(body, ctx, a) {
-      if (!store.listAudit) return ok({ items: [] });
-      const lim = Math.min(Math.max(parseInt(body.limit, 10) || 100, 1), 300);
-      return ok({ items: await store.listAudit(lim) });
-    },
-    async sessions_list(body, ctx, a) {
-      const users = new Map((await store.listUsers()).map(u => [u.id, u]));
-      const list = (await store.listSessions()).filter(s => s.expires_at > now()).map(s => ({
-        id: s.id, username: users.get(s.user_id)?.username || '?', fullName: users.get(s.user_id)?.full_name || '', device: s.device, ip: s.ip, createdAt: s.created_at, lastSeen: s.last_seen, current: s.token_hash === a.tokenHash
-      }));
-      return ok({ sessions: list });
-    },
-    async session_revoke(body, ctx, a) { await store.deleteSessionById(String(body.id || '')); return ok(); }
-  };
-  const ADMIN_ONLY = new Set(['users_list', 'user_create', 'user_update', 'user_delete', 'sessions_list', 'session_revoke', 'audit_list', 'view_link_create', 'view_link_list', 'view_link_revoke', 'view_link_update', 'backup_list', 'backup_now', 'backup_get']);
-
-  const handle = async function (action, body = {}, ctx = {}) {
+let drvShown = false;
+function renderDriver(d) {
+  if (drvShown) return; drvShown = true;
+  document.getElementById('co').textContent = d.company || 'الميزان برو'; document.getElementById('asof').textContent = 'تسجيل رحلة — ' + (d.label || '');
+  const I = (id, lb, t, ex) => `<div class="k">${lb}</div><input id="${id}" ${t === 'n' ? 'type="number" inputmode="decimal" min="0" step="0.01"' : 'maxlength="60"'} ${ex || ''} style="width:100%;padding:10px;font:inherit;margin:6px 0">`;
+  m.innerHTML = `<div class="card"><div class="k">المركبة</div><select id="dV" style="width:100%;padding:10px;font:inherit;margin:6px 0"><option value="">—</option>${(d.vehicles || []).map(v => `<option value="${esc(v.id)}">${esc(v.plate)}</option>`).join('')}</select>${I('dF', 'من', 't')}${I('dT', 'إلى', 't')}${I('dK', 'المسافة (كم)', 'n')}${I('dFu', 'الوقود', 'n')}${I('dTo', 'رسوم الطرق', 'n')}${I('dO', 'مصروفات أخرى', 'n')}${I('dN', 'ملاحظة', 't')}
+    <button id="dS" style="width:100%;padding:12px;background:#1e3a8a;color:#fff;border:0;border-radius:10px;font-weight:700;margin-top:8px">إرسال الرحلة</button><div id="dR" class="sub" style="margin-top:8px"></div></div>`;
+  document.getElementById('dS').onclick = async () => {
+    const b = document.getElementById('dS'), r = document.getElementById('dR'), g = id => document.getElementById(id).value; b.disabled = true;
     try {
-      // إلزام التحديث: أي نسخة أقدم من الحد الأدنى (أو لا ترسل رقم نسختها) تُرفض، عدا فحص الحالة
-      if (cfg.minVersion && action !== 'status' && action !== 'view_data' && action !== 'view_submit' && action !== 'digest_run' && action !== 'expiry_run' && verLess(body.appVersion, cfg.minVersion))
-        return fail(426, 'update_required', `هذه النسخة من البرنامج قديمة. يجب تحديث البرنامج إلى الإصدار ${cfg.minVersion} أو أحدث للمتابعة. اضغط «تحديث الآن» أو نزّل آخر نسخة.`, { minVersion: cfg.minVersion });
-      if (actions[action]) return await actions[action](body, ctx);
-      if (authed[action]) {
-        const a = await authSession(body, ctx.ip);
-        if (a.error) return a.error;
-        if (ADMIN_ONLY.has(action) && a.user.role !== 'admin') return fail(403, 'forbidden', 'هذه العملية للمدير العام فقط.');
-        return await authed[action](body, ctx, a);
-      }
-      return fail(404, 'unknown_action', 'عملية غير معروفة.');
-    } catch (e) {
-      console.error('handler error', action, e);
-      return fail(500, 'server_error', 'خطأ في الخادم.');
-    }
+      const x = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_submit', token, type: 'trip', vehicleId: g('dV'), from: g('dF'), to: g('dT'), km: g('dK'), fuel: g('dFu'), tolls: g('dTo'), other: g('dO'), note: g('dN') }) });
+      const j = await x.json();
+      if (j.ok) { r.innerHTML = '<b class="ok">✔ تم تسجيل الرحلة وسيراجعها المحاسب.</b>'; ['dF', 'dT', 'dK', 'dFu', 'dTo', 'dO', 'dN'].forEach(i => document.getElementById(i).value = ''); } else r.innerHTML = '<b class="bad">' + esc(j.message || 'تعذر الإرسال') + '</b>';
+    } catch (e) { r.innerHTML = '<b class="bad">تعذر الاتصال.</b>'; } finally { b.disabled = false; }
   };
-  handle.decide = async (kind, token) => { try { return await decide(kind, token); } catch (e) { console.error('decide error', e); return { status: 500, text: 'خطأ في الخادم.' }; } };
-  return handle;
 }
-
-// ===== محوّل Supabase + إرسال الإيميل (Resend) =====
-
-
-// إيميل مالك النظام: يُضبط كسر (Secret) باسم OWNER_EMAIL في Supabase — لا يُكتب داخل الكود
-const OWNER_EMAIL = Deno.env.get('OWNER_EMAIL');
-const MAIL_FROM = Deno.env.get('MAIL_FROM') || 'الميزان برو <onboarding@resend.dev>';
-const sb = createClient(Deno.env.get('SUPABASE_URL'), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'), { auth: { persistSession: false } });
-
-const iso = (ms) => new Date(ms).toISOString();
-const ms = (v) => (v ? new Date(v).getTime() : 0);
-const must = (r) => { if (r.error) throw new Error(r.error.message); return r.data; };
-
-const userOut = (u) => u && { ...u, created_at: ms(u.created_at), last_login: ms(u.last_login) };
-const sessOut = (s) => s && { ...s, created_at: ms(s.created_at), last_seen: ms(s.last_seen), expires_at: ms(s.expires_at) };
-const timeFields = ['created_at', 'last_login', 'last_seen', 'expires_at', 'at'];
-const reqTime = ['created_at', 'expires_at', 'approved_at', 'code_expires_at', 'code_sent_at'];
-const reqToDb = (o) => { const x = { ...o }; for (const k of reqTime) if (typeof x[k] === 'number') x[k] = iso(x[k]); return x; };
-const reqOut = (r) => { if (!r) return r; const x = { ...r }; for (const k of reqTime) x[k] = ms(x[k]); return x; };
-const toDb = (o) => { const x = { ...o }; for (const k of timeFields) if (typeof x[k] === 'number') x[k] = iso(x[k]); return x; };
-
-const store = {
-  async countUsers() { const r = await sb.from('app_users').select('id', { count: 'exact', head: true }); if (r.error) throw new Error(r.error.message); return r.count || 0; },
-  async getUserByName(u) { return userOut(must(await sb.from('app_users').select('*').eq('username', u).maybeSingle())); },
-  async getUserById(id) { if (!/^[0-9a-f-]{36}$/i.test(id)) return null; return userOut(must(await sb.from('app_users').select('*').eq('id', id).maybeSingle())); },
-  async listUsers() { return must(await sb.from('app_users').select('*').order('created_at')).map(userOut); },
-  async insertUser(u) { must(await sb.from('app_users').insert(toDb(u))); },
-  async updateUser(id, p) { must(await sb.from('app_users').update(toDb(p)).eq('id', id)); },
-  async deleteUser(id) { must(await sb.from('app_users').delete().eq('id', id)); },
-
-  // ---- طلبات الدخول (موافقة المالك + الكود) ----
-  async insertLoginRequest(r) { const d = must(await sb.from('login_requests').insert(reqToDb(r)).select('id').single()); return d.id; },
-  async getLoginRequest(id) { if (!/^[0-9a-f-]{36}$/i.test(id)) return null; return reqOut(must(await sb.from('login_requests').select('*').eq('id', id).maybeSingle())); },
-  async getLoginRequestByActionHash(h) { if (!h) return null; return reqOut(must(await sb.from('login_requests').select('*').or(`approve_hash.eq.${h},reject_hash.eq.${h}`).maybeSingle())); },
-  async updateLoginRequest(id, p) { must(await sb.from('login_requests').update(reqToDb(p)).eq('id', id)); },
-  async deleteLoginRequestsByUser(uid) { must(await sb.from('login_requests').delete().eq('user_id', uid)); },
-
-  async insertSession(s) { must(await sb.from('sessions').insert(toDb(s))); },
-  async getSession(h) { return sessOut(must(await sb.from('sessions').select('*').eq('token_hash', h).maybeSingle())); },
-  async updateSession(h, p) { must(await sb.from('sessions').update(toDb(p)).eq('token_hash', h)); },
-  async deleteSession(h) { must(await sb.from('sessions').delete().eq('token_hash', h)); },
-  async deleteSessionById(id) { if (/^[0-9a-f-]{36}$/i.test(id)) must(await sb.from('sessions').delete().eq('id', id)); },
-  async deleteSessionsByUser(uid) { must(await sb.from('sessions').delete().eq('user_id', uid)); },
-  async listSessions() { return must(await sb.from('sessions').select('*').order('last_seen', { ascending: false })).map(sessOut); },
-
-  // ---- روابط المتابعة على الجوال ----
-  async insertViewLink(l) { must(await sb.from('view_links').insert(toDb(l))); },
-  async getViewLinkByHash(h) { const r = must(await sb.from('view_links').select('*').eq('token_hash', h).maybeSingle()); return r && { ...r, created_at: ms(r.created_at), expires_at: ms(r.expires_at), last_used: ms(r.last_used) }; },
-  async listViewLinks() { return must(await sb.from('view_links').select('*').order('created_at', { ascending: false })).map(r => ({ ...r, created_at: ms(r.created_at), expires_at: ms(r.expires_at), last_used: ms(r.last_used) })); },
-  async setViewLinkExpiry(id, at) { if (/^[0-9a-f-]{36}$/i.test(id)) must(await sb.from('view_links').update({ expires_at: iso(at) }).eq('id', id).eq('revoked', false)); },
-  async listBackups() { return must(await sb.from('erp_backups').select('id,at,version,bytes,kind').order('at', { ascending: false }).limit(40)).map(r => ({ ...r, at: ms(r.at) })); },
-  async getBackup(id) { if (!/^\d{1,12}$/.test(id)) return null; const r = must(await sb.from('erp_backups').select('at,data').eq('id', id).maybeSingle()); return r && { at: ms(r.at), data: r.data }; },
-  async runBackup(kind) { must(await sb.rpc('erp_backup_run', { p_kind: kind === 'manual' ? 'manual' : 'auto' })); },
-  async revokeViewLink(id) { if (/^[0-9a-f-]{36}$/i.test(id)) must(await sb.from('view_links').update({ revoked: true }).eq('id', id)); },
-  async touchViewLink(id, at) { must(await sb.from('view_links').update({ last_used: iso(at) }).eq('id', id)); },
-
-  async addLog(l) { must(await sb.from('auth_log').insert(toDb(l))); },
-  async countLog({ kind, username, ip, since }) {
-    let q = sb.from('auth_log').select('id', { count: 'exact', head: true }).eq('kind', kind).gte('at', iso(since));
-    if (username) q = q.eq('username', username);
-    if (ip) q = q.eq('ip', ip);
-    const r = await q; if (r.error) throw new Error(r.error.message); return r.count || 0;
-  },
-
-  async addAudit(l) { must(await sb.from('audit_trail').insert({ at: iso(l.at), username: l.username, kind: l.kind, summary: l.summary, details: l.details, ip: l.ip })); },
-  async listAudit(n) { return must(await sb.from('audit_trail').select('at,username,kind,summary,details,ip').order('at', { ascending: false }).limit(n)).map(r => ({ ...r, at: ms(r.at) })); },
-
-  // البيانات في جداول مستقلة (erp_*): إصدار + قيم مفردة في erp_meta، وصف لكل سجل في جدول مجموعته
-  async getDataMeta() { const d = must(await sb.from('erp_meta').select('version,updated_by').eq('id', 1).single()); return { version: Number(d.version), updated_by: d.updated_by }; },
-  async getData() { const d = must(await sb.rpc('erp_load')); return { data: d.data, version: Number(d.version), updated_by: d.updated_by }; },
-  // حفظ ذري: الدالة erp_save تتحقق من الإصدار تحت قفل ثم تطبق التغييرات صفاً بصف في معاملة واحدة
-  async saveData(expected, data, by, changes) {
-    if (!changes) return { ok: false };
-    const d = must(await sb.rpc('erp_save', { expected, changes, by }));
-    return d && d.ok ? { ok: true, version: Number(d.version) } : { ok: false };
-  }
-};
-
-// الإرسال: Gmail SMTP (يصل لأي مستخدم) إن ضُبط GMAIL_APP_PASSWORD، وإلا Resend (يصل لإيميل المالك فقط ما لم يُوثَّق دومين).
-// الحساب المرسِل = GMAIL_USER إن وُجد وإلا OWNER_EMAIL. بدون "to" تُرسل الرسالة للمالك.
-const GMAIL_USER = Deno.env.get('GMAIL_USER') || OWNER_EMAIL;
-const GMAIL_PASS = (Deno.env.get('GMAIL_APP_PASSWORD') || '').replace(/\s+/g, '');
-let smtp = null;
-async function mail(subject, html, to) {
-  const rcpt = to || OWNER_EMAIL;
-  if (!rcpt) throw new Error('OWNER_EMAIL غير مضبوط');
-  if (GMAIL_PASS && GMAIL_USER) {
-    if (!smtp) { const nm = await import('npm:nodemailer@6.9.14'); smtp = nm.default.createTransport({ host: 'smtp.gmail.com', port: 465, secure: true, auth: { user: GMAIL_USER, pass: GMAIL_PASS } }); }
-    await smtp.sendMail({ from: { name: 'الميزان برو', address: GMAIL_USER }, to: rcpt, subject, html });
-    return;
-  }
-  const key = Deno.env.get('RESEND_API_KEY');
-  if (!key) throw new Error('لم يُضبط GMAIL_APP_PASSWORD ولا RESEND_API_KEY');
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: MAIL_FROM, to: [rcpt], subject, html })
-  });
-  if (!res.ok) throw new Error('Resend ' + res.status + ': ' + (await res.text()));
+async function load() {
+  if (token.length < 32) { m.innerHTML = '<div class="msg">الرابط ناقص. اطلب من المدير العام رابط متابعة جديداً.</div>'; return; }
+  const rf = document.getElementById('rf'); rf.disabled = true;
+  try {
+    const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_data', token }), cache: 'no-store' });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { m.innerHTML = `<div class="msg"><b>${esc(d.message || 'تعذر التحميل')}</b><br>اطلب من المدير العام رابطاً جديداً إن لزم.</div>`; return; }
+    if (d.kind === 'customer') renderStatement(d); else if (d.kind === 'entry') renderEntry(d); else if (d.kind === 'driver') renderDriver(d); else render(d);
+  } catch (e) { m.innerHTML = '<div class="msg">تعذر الاتصال بالإنترنت. حاول مرة أخرى.</div>'; }
+  finally { rf.disabled = false; }
 }
-const PUBLIC_URL = Deno.env.get('PUBLIC_FUNCTION_URL') || (Deno.env.get('SUPABASE_URL') + '/functions/v1/almizan');
-const handle = createHandler({
-  store, mail,
-  cfg: { minVersion: (Deno.env.get('MIN_APP_VERSION') || '').trim(), bootstrapKey: Deno.env.get('BOOTSTRAP_KEY') || '', ownerContact: OWNER_EMAIL || '', ownerEmail: OWNER_EMAIL || '', digestSecret: Deno.env.get('DIGEST_SECRET') || '', publicUrl: PUBLIC_URL }
-});
-const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'content-type, authorization, apikey, x-client-info', 'Access-Control-Allow-Methods': 'POST, OPTIONS' };
-
-Deno.serve(async (req) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
-  if (req.method === 'GET') {   // رابط الموافقة / الرفض القادم من إيميل المالك
-    const u = new URL(req.url);
-    const a = u.searchParams.get('a'), t = u.searchParams.get('t');
-    if ((a !== 'approve' && a !== 'reject') || !t) return new Response('الميزان برو ERP', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-    const d = await handle.decide(a, t);
-    if (d.redirect) return new Response(null, { status: 302, headers: { Location: d.redirect } });
-    return new Response(d.text, { status: d.status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-  }
-  let body = {};
-  try { body = await req.json(); } catch { return new Response(JSON.stringify({ ok: false, error: 'bad_json', message: 'طلب غير صالح' }), { status: 400, headers: { ...CORS, 'Content-Type': 'application/json' } }); }
-  const ip = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim();
-  const r = await handle(String(body.action || ''), body, { ip });
-  return new Response(JSON.stringify(r.body), { status: r.status, headers: { ...CORS, 'Content-Type': 'application/json' } });
-});
+load(); setInterval(() => { if (!document.hidden) load(); }, 120000);
+</script>
+</body>
+</html>
