@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1e3a8a">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="الميزان برو"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20180%20180%27%3E%3Crect%20width%3D%27180%27%20height%3D%27180%27%20rx%3D%2738%27%20fill%3D%27%231e3a8a%27/%3E%3Ctext%20x%3D%2790%27%20y%3D%27118%27%20font-size%3D%2796%27%20text-anchor%3D%27middle%27%20fill%3D%27%23fff%27%20font-family%3D%27Arial%27%3E%E2%9A%96%3C/text%3E%3C/svg%3E"><link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20180%20180%27%3E%3Crect%20width%3D%27180%27%20height%3D%27180%27%20rx%3D%2738%27%20fill%3D%27%231e3a8a%27/%3E%3Ctext%20x%3D%2790%27%20y%3D%27118%27%20font-size%3D%2796%27%20text-anchor%3D%27middle%27%20fill%3D%27%23fff%27%20font-family%3D%27Arial%27%3E%E2%9A%96%3C/text%3E%3C/svg%3E">
+<title>متابعة الميزان برو</title>
+<style>
+:root{--bg:#f1f5f9;--card:#fff;--tx:#0f172a;--mut:#64748b;--bd:#e2e8f0;--pri:#1e3a8a;--ok:#047857;--bad:#b91c1c;--warn:#b45309}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1220;--card:#152033;--tx:#eef3fb;--mut:#9fb2d0;--bd:#2c3d5c;--pri:#60a5fa;--ok:#34d399;--bad:#f87171;--warn:#fbbf24}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:Tahoma,"Segoe UI",system-ui,sans-serif;padding:0 0 env(safe-area-inset-bottom)}
+header{background:#1e3a8a;color:#fff;padding:14px 16px calc(14px);position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:8px}
+header h1{font-size:16px;margin:0}header small{opacity:.8;font-size:11px;display:block;margin-top:2px}
+button{font:inherit;cursor:pointer}
+#rf{background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:10px;padding:8px 12px;font-weight:700;font-size:12px}
+main{padding:12px 14px;max-width:760px;margin:auto}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:12px}
+.card .k{font-size:11px;color:var(--mut);font-weight:700}
+.card .v{font-size:19px;font-weight:800;margin-top:4px;direction:ltr;text-align:right;font-variant-numeric:tabular-nums}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+h2{font-size:13px;margin:18px 2px 8px;color:var(--mut)}
+.row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--bd);font-size:13px}
+.row:last-child{border:0}.row b{direction:ltr;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sub{font-size:11px;color:var(--mut)}
+.msg{margin:40px 16px;text-align:center;line-height:2}
+.flag{background:#fef3c7;color:#78350f;border-radius:12px;padding:10px 12px;font-size:12px;font-weight:700;margin-bottom:10px}
+@media(prefers-color-scheme:dark){.flag{background:#3b2e0b;color:#fde68a}}
+footer{padding:16px;text-align:center;font-size:10px;color:var(--mut)}
+</style>
+</head>
+<body>
+<header><div><h1 id="co">الميزان برو</h1><small id="asof">…</small></div><button id="rf" onclick="load()">تحديث ⟳</button></header>
+<main id="m"><div class="msg">جاري التحميل…</div></main>
+<footer>عرض للقراءة فقط • الميزان برو ERP</footer>
+<script>
+const API = 'https://zktkuxgiahtuyjgtmjfq.supabase.co/functions/v1/almizan';
+const token = (location.hash || '').replace(/^#/, '').trim();
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const f = n => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const m = document.getElementById('m');
+function box(k, v, cls) { return `<div class="card"><div class="k">${k}</div><div class="v ${cls || ''}">${f(v)}</div></div>`; }
+function list(title, arr, empty) { return `<h2>${title}</h2><div class="card">${arr.length ? arr.map(x => `<div class="row"><span>${esc(x.name)}</span><b>${f(x.amount)}</b></div>`).join('') : `<div class="sub">${empty}</div>`}</div>`; }
+function render(d) {
+  const s = d.summary; document.getElementById('co').textContent = s.company || 'الميزان برو'; document.getElementById('asof').textContent = 'بيانات حتى ' + s.asOf + ' • ' + new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' });
+  m.innerHTML = (s.reviews ? `<div class="flag">🚩 ${s.reviews} معاملة بانتظار إعادة النظر</div>` : '') +
+    `<div class="grid">${box('الصندوق', s.cash)}${box('البنك', s.bank)}${box('مبيعات الشهر', s.salesMonth, 'ok')}${box('مبيعات السنة', s.salesYear, 'ok')}${box('مصروفات الشهر', s.expMonth, 'warn')}${box('مصروفات السنة', s.expYear, 'warn')}${box('مستحق من العملاء', s.receivables)}${box('منها متأخر +30 يوماً', s.overdue, s.overdue > 0 ? 'bad' : '')}${box('مستحق للموردين', s.payables)}${box('صافي الضريبة المستحقة', s.vatNet, s.vatNet > 0 ? 'warn' : '')}${box('قيمة المخزون', s.inventory)}<div class="card"><div class="k">فواتير هذا الشهر</div><div class="v">${s.invoicesMonth}</div></div></div>` +
+    list('أكبر المستحقات على العملاء', s.topCustomers, 'لا توجد مستحقات.') + list('أكبر المستحقات للموردين', s.topSuppliers, 'لا توجد مستحقات.') +
+    `<h2>آخر الفواتير</h2><div class="card">${s.recent.length ? s.recent.map(i => `<div class="row"><span>${esc(i.no)}<div class="sub">${esc(i.date)} • ${esc(i.customer || 'عميل نقدي')}</div></span><b>${f(i.total)}${i.remain > 0 ? `<div class="sub bad">متبقي ${f(i.remain)}</div>` : ''}</b></div>`).join('') : '<div class="sub">لا توجد فواتير.</div>'}</div>` +
+    `<div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
+}
+
+let INVS = {}, CUR = '';
+function showInv(id) {
+  const v = INVS[id]; if (!v) return; const rem = Math.max(0, Math.round((v.total - v.paid) * 100) / 100);
+  const o = document.createElement('div'); o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9;overflow:auto;padding:14px';
+  o.innerHTML = `<div class="card" style="max-width:560px;margin:auto"><div style="display:flex;justify-content:space-between;align-items:center"><b>فاتورة ${esc(v.no)}</b><button id="ivX" style="background:#334155;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit">إغلاق</button></div><div class="sub">${esc(v.date)} • ${esc(CUR)}</div>
+    ${v.items.map(x => `<div class="row"><span>${esc(x.desc)}<div class="sub">${x.qty} × ${f(x.price)} + ضريبة ${f(x.vat)}</div></span><b>${f(x.total)}</b></div>`).join('')}
+    <div class="row"><span>الإجمالي قبل الضريبة</span><b>${f(v.subtotal)}</b></div><div class="row"><span>ضريبة القيمة المضافة</span><b>${f(v.vat)}</b></div><div class="row"><span><b>الإجمالي</b></span><b>${f(v.total)}</b></div>
+    <div class="row"><span>المدفوع</span><b>${f(v.paid)}</b></div><div class="row"><span>المتبقي</span><b class="${rem > 0 ? 'bad' : 'ok'}">${f(rem)}</b></div>${v.notes ? `<div class="sub" style="margin-top:8px">${esc(v.notes)}</div>` : ''}</div>`;
+  document.body.appendChild(o); o.onclick = e => { if (e.target === o || e.target.id === 'ivX') o.remove(); };
+}
+let STAB = 'inv', LASTD = null;
+function setTab(t) { STAB = t; if (LASTD) renderStatement(LASTD); }
+function renderStatement(d) {
+  LASTD = d; const s = d.statement; INVS = s.invoices || {}; CUR = s.customer; document.getElementById('co').textContent = s.company || 'الميزان برو'; document.getElementById('asof').textContent = 'كشف حساب • ' + s.asOf;
+  const list = s.invList || Object.keys(INVS), pays = s.payList || [];
+  const tab = (k, t, n) => `<button onclick="setTab('${k}')" style="flex:1;padding:11px 6px;border:0;border-radius:10px;font:inherit;font-weight:700;color:#fff;background:${STAB === k ? '#2563eb' : '#1e293b'}">${t} (${n})</button>`;
+  const invRows = list.length ? list.map(id => { const v = INVS[id]; if (!v) return ''; const rem = Math.max(0, Math.round((v.total - v.paid) * 100) / 100); return `<div class="row" onclick="showInv('${esc(id)}')" style="cursor:pointer"><span>🧾 ${esc(v.no)}<div class="sub">${esc(v.date)} • المدفوع ${f(v.paid)}</div></span><b>${f(v.total)}<div class="sub ${rem > 0 ? 'bad' : 'ok'}">${rem > 0 ? 'متبقي ' + f(rem) : 'مسددة ✓'}</div></b></div>`; }).join('') : '<div class="sub">لا توجد فواتير.</div>';
+  const payRows = pays.length ? pays.map(p => `<div class="row"><span>${esc(p.desc || 'دفعة')}<div class="sub">${esc(p.date)}</div></span><b class="ok">${f(p.amount)}</b></div>`).join('') : '<div class="sub">لا توجد دفعات.</div>';
+  m.innerHTML = `<div class="card"><div class="k">${esc(s.customer)}</div><div class="sub">${s.balance > 0 ? 'المبلغ المتبقي المستحق عليكم' : s.balance < 0 ? 'رصيد دائن لكم' : 'لا يوجد رصيد'}</div><div class="v ${s.balance > 0 ? 'bad' : 'ok'}">${f(Math.abs(s.balance))}</div>
+    <div style="display:flex;gap:10px;margin-top:6px"><div class="sub" style="flex:1">إجمالي الفواتير<br><b style="color:var(--tx)">${f(s.totalInvoiced || 0)}</b></div><div class="sub" style="flex:1">إجمالي المدفوع<br><b style="color:var(--tx)">${f(s.totalPaid || 0)}</b></div></div></div>
+    <div style="display:flex;gap:8px;margin:14px 0">${tab('inv', 'فواتير', list.length)}${tab('pay', 'دفعات', pays.length)}</div>
+    <div class="card">${STAB === 'inv' ? invRows : payRows}</div>
+    <div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
+}
+let entryShown = false;
+function renderEntry(d) {
+  if (entryShown) return; entryShown = true;
+  document.getElementById('co').textContent = d.company || 'الميزان برو'; document.getElementById('asof').textContent = 'إدخال سريع (يُحفظ كمسودة للاعتماد)';
+  const opt = a => a.map(x => `<option value="${esc(x.code)}">${esc(x.name)}</option>`).join('');
+  m.innerHTML = `<div class="card"><div class="k">نوع العملية</div><select id="eT" style="width:100%;padding:10px;font:inherit;margin:6px 0"><option value="expense">مصروف</option><option value="receipt">قبض / إيراد</option></select>
+    <div class="k">الحساب</div><select id="eA" style="width:100%;padding:10px;font:inherit;margin:6px 0"></select>
+    <div class="k">المبلغ</div><input id="eM" type="number" inputmode="decimal" min="0" step="0.01" style="width:100%;padding:10px;font:inherit;margin:6px 0">
+    <div class="k">البيان</div><input id="eD" maxlength="200" style="width:100%;padding:10px;font:inherit;margin:6px 0">
+    <button id="eS" style="width:100%;padding:12px;background:#1e3a8a;color:#fff;border:0;border-radius:10px;font-weight:700;margin-top:8px">إرسال للاعتماد</button><div id="eR" class="sub" style="margin-top:8px"></div></div>`;
+  const fill = () => { document.getElementById('eA').innerHTML = opt(document.getElementById('eT').value === 'expense' ? d.expenseAccounts : d.revenueAccounts); }; fill(); document.getElementById('eT').onchange = fill;
+  document.getElementById('eS').onclick = async () => {
+    const b = document.getElementById('eS'), r = document.getElementById('eR'); b.disabled = true;
+    try {
+      const x = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_submit', token, type: document.getElementById('eT').value, account: document.getElementById('eA').value, amount: document.getElementById('eM').value, desc: document.getElementById('eD').value }) });
+      const j = await x.json();
+      if (j.ok) { r.innerHTML = '<b class="ok">✔ تم الإرسال. سيعتمده المحاسب في البرنامج.</b>'; document.getElementById('eM').value = ''; document.getElementById('eD').value = ''; } else r.innerHTML = '<b class="bad">' + esc(j.message || 'تعذر الإرسال') + '</b>';
+    } catch (e) { r.innerHTML = '<b class="bad">تعذر الاتصال.</b>'; } finally { b.disabled = false; }
+  };
+}
+
+let drvShown = false;
+function renderDriver(d) {
+  if (drvShown) return; drvShown = true;
+  document.getElementById('co').textContent = d.company || 'الميزان برو'; document.getElementById('asof').textContent = 'تسجيل رحلة — ' + (d.label || '');
+  const I = (id, lb, t, ex) => `<div class="k">${lb}</div><input id="${id}" ${t === 'n' ? 'type="number" inputmode="decimal" min="0" step="0.01"' : 'maxlength="60"'} ${ex || ''} style="width:100%;padding:10px;font:inherit;margin:6px 0">`;
+  m.innerHTML = `<div class="card"><div class="k">المركبة</div><select id="dV" style="width:100%;padding:10px;font:inherit;margin:6px 0"><option value="">—</option>${(d.vehicles || []).map(v => `<option value="${esc(v.id)}">${esc(v.plate)}</option>`).join('')}</select>${I('dF', 'من', 't')}${I('dT', 'إلى', 't')}${I('dK', 'المسافة (كم)', 'n')}${I('dFu', 'الوقود', 'n')}${I('dTo', 'رسوم الطرق', 'n')}${I('dO', 'مصروفات أخرى', 'n')}${I('dN', 'ملاحظة', 't')}
+    <button id="dS" style="width:100%;padding:12px;background:#1e3a8a;color:#fff;border:0;border-radius:10px;font-weight:700;margin-top:8px">إرسال الرحلة</button><div id="dR" class="sub" style="margin-top:8px"></div></div>`;
+  document.getElementById('dS').onclick = async () => {
+    const b = document.getElementById('dS'), r = document.getElementById('dR'), g = id => document.getElementById(id).value; b.disabled = true;
+    try {
+      const x = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_submit', token, type: 'trip', vehicleId: g('dV'), from: g('dF'), to: g('dT'), km: g('dK'), fuel: g('dFu'), tolls: g('dTo'), other: g('dO'), note: g('dN') }) });
+      const j = await x.json();
+      if (j.ok) { r.innerHTML = '<b class="ok">✔ تم تسجيل الرحلة وسيراجعها المحاسب.</b>'; ['dF', 'dT', 'dK', 'dFu', 'dTo', 'dO', 'dN'].forEach(i => document.getElementById(i).value = ''); } else r.innerHTML = '<b class="bad">' + esc(j.message || 'تعذر الإرسال') + '</b>';
+    } catch (e) { r.innerHTML = '<b class="bad">تعذر الاتصال.</b>'; } finally { b.disabled = false; }
+  };
+}
+async function load() {
+  if (token.length < 32) { m.innerHTML = '<div class="msg">الرابط ناقص. اطلب من المدير العام رابط متابعة جديداً.</div>'; return; }
+  const rf = document.getElementById('rf'); rf.disabled = true;
+  try {
+    const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view_data', token }), cache: 'no-store' });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { m.innerHTML = `<div class="msg"><b>${esc(d.message || 'تعذر التحميل')}</b><br>اطلب من المدير العام رابطاً جديداً إن لزم.</div>`; return; }
+    if (d.kind === 'customer') renderStatement(d); else if (d.kind === 'entry') renderEntry(d); else if (d.kind === 'driver') renderDriver(d); else render(d);
+  } catch (e) { m.innerHTML = '<div class="msg">تعذر الاتصال بالإنترنت. حاول مرة أخرى.</div>'; }
+  finally { rf.disabled = false; }
+}
+load(); setInterval(() => { if (!document.hidden) load(); }, 120000);
+</script>
+</body>
+</html>
