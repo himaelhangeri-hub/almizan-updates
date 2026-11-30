@@ -55,9 +55,29 @@ function render(d) {
     `<div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
 }
 
+let INVS = {}, CUR = '';
+function showInv(id) {
+  const v = INVS[id]; if (!v) return; const rem = Math.max(0, Math.round((v.total - v.paid) * 100) / 100);
+  const o = document.createElement('div'); o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9;overflow:auto;padding:14px';
+  o.innerHTML = `<div class="card" style="max-width:560px;margin:auto"><div style="display:flex;justify-content:space-between;align-items:center"><b>فاتورة ${esc(v.no)}</b><button id="ivX" style="background:#334155;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit">إغلاق</button></div><div class="sub">${esc(v.date)} • ${esc(CUR)}</div>
+    ${v.items.map(x => `<div class="row"><span>${esc(x.desc)}<div class="sub">${x.qty} × ${f(x.price)} + ضريبة ${f(x.vat)}</div></span><b>${f(x.total)}</b></div>`).join('')}
+    <div class="row"><span>الإجمالي قبل الضريبة</span><b>${f(v.subtotal)}</b></div><div class="row"><span>ضريبة القيمة المضافة</span><b>${f(v.vat)}</b></div><div class="row"><span><b>الإجمالي</b></span><b>${f(v.total)}</b></div>
+    <div class="row"><span>المدفوع</span><b>${f(v.paid)}</b></div><div class="row"><span>المتبقي</span><b class="${rem > 0 ? 'bad' : 'ok'}">${f(rem)}</b></div>${v.notes ? `<div class="sub" style="margin-top:8px">${esc(v.notes)}</div>` : ''}</div>`;
+  document.body.appendChild(o); o.onclick = e => { if (e.target === o || e.target.id === 'ivX') o.remove(); };
+}
+let STAB = 'inv', LASTD = null;
+function setTab(t) { STAB = t; if (LASTD) renderStatement(LASTD); }
 function renderStatement(d) {
-  const s = d.statement; document.getElementById('co').textContent = s.company || 'الميزان برو'; document.getElementById('asof').textContent = 'كشف حساب • ' + s.asOf;
-  m.innerHTML = `<div class="card"><div class="k">${esc(s.customer)}</div><div class="v ${s.balance > 0 ? 'bad' : 'ok'}">${f(Math.abs(s.balance))}</div><div class="sub">${s.balance > 0 ? 'مستحق عليكم' : s.balance < 0 ? 'رصيد دائن لكم' : 'لا يوجد رصيد'}</div></div><h2>الحركات</h2><div class="card">${s.rows.length ? s.rows.slice().reverse().map(r => `<div class="row"><span>${esc(r.desc)}<div class="sub">${esc(r.date)}</div></span><b>${r.debit ? '+' + f(r.debit) : '-' + f(r.credit)}<div class="sub">الرصيد ${f(r.balance)}</div></b></div>`).join('') : '<div class="sub">لا توجد حركات.</div>'}</div><div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
+  LASTD = d; const s = d.statement; INVS = s.invoices || {}; CUR = s.customer; document.getElementById('co').textContent = s.company || 'الميزان برو'; document.getElementById('asof').textContent = 'كشف حساب • ' + s.asOf;
+  const list = s.invList || Object.keys(INVS), pays = s.payList || [];
+  const tab = (k, t, n) => `<button onclick="setTab('${k}')" style="flex:1;padding:11px 6px;border:0;border-radius:10px;font:inherit;font-weight:700;color:#fff;background:${STAB === k ? '#2563eb' : '#1e293b'}">${t} (${n})</button>`;
+  const invRows = list.length ? list.map(id => { const v = INVS[id]; if (!v) return ''; const rem = Math.max(0, Math.round((v.total - v.paid) * 100) / 100); return `<div class="row" onclick="showInv('${esc(id)}')" style="cursor:pointer"><span>🧾 ${esc(v.no)}<div class="sub">${esc(v.date)} • المدفوع ${f(v.paid)}</div></span><b>${f(v.total)}<div class="sub ${rem > 0 ? 'bad' : 'ok'}">${rem > 0 ? 'متبقي ' + f(rem) : 'مسددة ✓'}</div></b></div>`; }).join('') : '<div class="sub">لا توجد فواتير.</div>';
+  const payRows = pays.length ? pays.map(p => `<div class="row"><span>${esc(p.desc || 'دفعة')}<div class="sub">${esc(p.date)}</div></span><b class="ok">${f(p.amount)}</b></div>`).join('') : '<div class="sub">لا توجد دفعات.</div>';
+  m.innerHTML = `<div class="card"><div class="k">${esc(s.customer)}</div><div class="sub">${s.balance > 0 ? 'المبلغ المتبقي المستحق عليكم' : s.balance < 0 ? 'رصيد دائن لكم' : 'لا يوجد رصيد'}</div><div class="v ${s.balance > 0 ? 'bad' : 'ok'}">${f(Math.abs(s.balance))}</div>
+    <div style="display:flex;gap:10px;margin-top:6px"><div class="sub" style="flex:1">إجمالي الفواتير<br><b style="color:#e2e8f0">${f(s.totalInvoiced || 0)}</b></div><div class="sub" style="flex:1">إجمالي المدفوع<br><b style="color:#e2e8f0">${f(s.totalPaid || 0)}</b></div></div></div>
+    <div style="display:flex;gap:8px;margin:14px 0">${tab('inv', 'فواتير', list.length)}${tab('pay', 'دفعات', pays.length)}</div>
+    <div class="card">${STAB === 'inv' ? invRows : payRows}</div>
+    <div class="sub" style="text-align:center;margin-top:14px">ينتهي هذا الرابط: ${new Date(d.expiresAt).toLocaleDateString('ar-SA')}</div>`;
 }
 let entryShown = false;
 function renderEntry(d) {
