@@ -269,19 +269,15 @@ function renderAssistant(d) {
     document.getElementById('pinGo').onclick = go; document.getElementById('pinIn').onkeydown = e => { if (e.key === 'Enter') go(); }; return; }
   AS_INIT = true;
   const chips = ['ملخص اليوم', 'ملخص', 'مبيعات هذا الشهر', 'مصروفات هذا الشهر', 'أرباح هذا الشهر', 'رصيد الصندوق والبنك', 'المتأخرات', 'مستحقات الموردين', 'إقامات تنتهي قريباً', 'جوازات منتهية أو قريبة', 'آخر القيود', 'آخر الفواتير', 'الأصناف', 'نواقص المخزون', 'تكلفة الموظفين', 'ماذا تستطيع؟'];
-  document.body.classList.add('chat');
-  document.querySelector('header').innerHTML = '<div class="av">🤖</div><div class="hd"><h1 id="co"></h1><small id="asof">المساعد الذكي · متصل</small></div><button id="rf" style="display:none"></button><button class="hb" id="asSp" title="الصوت">🔊</button><button class="hb" id="asCall" title="محادثة صوتية">📞</button>';
-  document.getElementById('co').textContent = d.company || 'الميزان برو';
-  m.innerHTML = '<div class="as-wrap"><div class="as-log" id="asLog"><div class="as-day">اليوم</div><div class="b a">أهلاً بك 👋 اسألني عن أي شيء في البرنامج: الحسابات والقيود والفواتير والعملاء والموردين والرواتب والإقامات والجوازات. اكتب سؤالك، أو اضغط 🎤 للتحدث، أو 📞 لمحادثة صوتية متواصلة.' + asTm(false) + '</div></div>' +
-    '<div class="as-chips">' + chips.map(c => '<button data-q="' + esc(c) + '">' + esc(c) + '</button>').join('') + '</div>' +
-    '<div class="as-bar"><input id="asIn" placeholder="اكتب رسالة" autocomplete="off"><button id="asGo" aria-label="إرسال"></button></div></div>';
-  const goB = document.getElementById('asGo'), inB = document.getElementById('asIn'); const sync = () => { goB.innerHTML = inB.value.trim() ? SEND_SVG : MIC_SVG; }; sync(); inB.oninput = sync;
+  m.innerHTML = '<div class="as-wrap"><div class="as-chips">' + chips.map(c => '<button data-q="' + esc(c) + '">' + esc(c) + '</button>').join('') + '</div><div class="as-log" id="asLog"><div class="b a">أهلاً بك 👋 اسألني عن أي شيء في البرنامج: الحسابات والقيود والفواتير والعملاء والموردين والرواتب والإقامات والجوازات. يمكنك الكتابة أو الضغط على 🎤 للتحدث، أو 📞 لمحادثة صوتية متواصلة.</div></div>' +
+    '<div class="as-bar"><button class="alt" id="asSp" title="الصوت">🔊</button><button class="alt" id="asCall" title="محادثة صوتية">📞</button><button class="alt" id="asMic" title="تحدث">🎤</button><input id="asIn" placeholder="اسأل أو تحدث…" autocomplete="off"><button id="asGo">إرسال</button></div></div>';
   m.querySelectorAll('.as-chips button').forEach(b => b.onclick = () => asAsk(b.dataset.q));
   try { if (localStorage.getItem('almizan_autobrief') !== '0') setTimeout(() => { if (!AS_BUSY) asAsk('ملخص اليوم'); }, 700); } catch (x) { }   // يقرأ ملخص اليوم تلقائياً عند الفتح (اضغط 🔇 لإيقاف الصوت)
-  document.getElementById('asGo').onclick = () => { const i = document.getElementById('asIn'); const q = i.value.trim(); if (!q) { asListen(false); return; } i.value = ''; sync(); asAsk(q); };
-  document.getElementById('asIn').onkeydown = e => { if (e.key === 'Enter' && document.getElementById('asIn').value.trim()) document.getElementById('asGo').click(); };
+  document.getElementById('asGo').onclick = () => { const i = document.getElementById('asIn'); const q = i.value.trim(); i.value = ''; if (q) asAsk(q); };
+  document.getElementById('asIn').onkeydown = e => { if (e.key === 'Enter') document.getElementById('asGo').click(); };
   document.getElementById('asSp').onclick = e => { AS_SPEAK = !AS_SPEAK; e.currentTarget.textContent = AS_SPEAK ? '🔊' : '🔇'; if (!AS_SPEAK) asStop(); };
-    document.getElementById('asCall').onclick = e => { AS_CALL = !AS_CALL; e.target.classList.toggle('on', AS_CALL); if (AS_CALL) { AS_SPEAK = true; document.getElementById('asSp').textContent = '🔊'; asListen(true); } else { try { AS_REC && AS_REC.abort(); } catch (x) { } try { speechSynthesis.cancel(); } catch (x) { } } };
+    document.getElementById('asMic').onclick = () => asListen(false);
+  document.getElementById('asCall').onclick = e => { AS_CALL = !AS_CALL; e.target.classList.toggle('on', AS_CALL); if (AS_CALL) { AS_SPEAK = true; document.getElementById('asSp').textContent = '🔊'; asListen(true); } else { try { AS_REC && AS_REC.abort(); } catch (x) { } try { speechSynthesis.cancel(); } catch (x) { } } };
 }
 async function asCall(extra) {
   try { const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ action: 'view_ask', token }, extra)), cache: 'no-store' }); const d = await r.json().catch(() => ({})); if (!r.ok && !d.message) d.message = 'تعذر الاتصال'; return d; } catch (e) { return { ok: false, message: 'تعذر الاتصال بالإنترنت.' }; }
@@ -294,8 +290,9 @@ function asFollow(q) {
   return q;
 }
 const SEND_SVG = '<svg viewBox="0 0 24 24"><path d="M3.4 20.4 22 12 3.4 3.6 3.4 10.1 15 12 3.4 13.9z" transform="translate(24 0) scale(-1 1)"/></svg>', MIC_SVG = '<svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V22h2v-3.1A7 7 0 0 0 19 12z"/></svg>';
-function asTm(mine) { const d = new Date(); return '<span class="tm"><span>' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + '</span>' + (mine ? '<i>✓✓</i>' : '') + '</span>'; }
-function asBottom() { const l = document.getElementById('asLog'); if (l) l.scrollTop = l.scrollHeight; }
+function asTm(mine) { return ''; }
+function asTmOld(mine) { const d = new Date(); return '<span class="tm"><span>' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + '</span>' + (mine ? '<i>✓✓</i>' : '') + '</span>'; }
+function asBottom() { const l = document.getElementById('asLog'); if (l && l.lastElementChild) l.lastElementChild.scrollIntoView({ block: 'end', behavior: 'smooth' }); }
 async function asAsk(q0) {
   if (AS_BUSY) return; const log = document.getElementById('asLog'); if (!log) return; const q = asFollow(q0);
   log.insertAdjacentHTML('beforeend', '<div class="b q">' + esc(q0) + asTm(true) + '</div>'); const wait = document.createElement('div'); wait.className = 'b a'; wait.innerHTML = '<span class="dots"><i></i><i></i><i></i></span>'; log.appendChild(wait); asBottom();
@@ -307,14 +304,14 @@ async function asAsk(q0) {
   asBottom();
 }
 function asListen(continuous) {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition; const mic = document.getElementById('asGo');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition; const mic = document.getElementById('asMic');
   if (!SR) { alert('متصفحك لا يدعم الإدخال الصوتي. اكتب سؤالك، أو افتح الرابط في Chrome على أندرويد.'); AS_CALL = false; return; }
   try { AS_REC && AS_REC.abort(); } catch (e) { } asStop();
   const rec = new SR(); AS_REC = rec; rec.lang = 'ar-SA'; rec.interimResults = true; rec.maxAlternatives = 1; let fin = '';
   rec.onstart = () => { mic && mic.classList.add('on'); const i = document.getElementById('asIn'); if (i) i.placeholder = 'أستمع إليك…'; };
   rec.onresult = e => { let t = ''; for (let i = e.resultIndex; i < e.results.length; i++) { t += e.results[i][0].transcript; if (e.results[i].isFinal) fin = t; } const i = document.getElementById('asIn'); if (i) { i.value = t; i.dispatchEvent(new Event('input')); } };
   rec.onerror = e => { if (e.error === 'not-allowed') { alert('اسمح للمتصفح باستخدام الميكروفون من إعدادات الموقع.'); AS_CALL = false; const c = document.getElementById('asCall'); c && c.classList.remove('on'); } };
-  rec.onend = () => { mic && mic.classList.remove('on'); const i = document.getElementById('asIn'); if (i) { i.placeholder = 'اكتب رسالة'; const q = (fin || i.value).trim(); i.value = ''; if (q) asAsk(q); else if (continuous && AS_CALL) setTimeout(() => asListen(true), 600); } };
+  rec.onend = () => { mic && mic.classList.remove('on'); const i = document.getElementById('asIn'); if (i) { i.placeholder = 'اسأل أو تحدث…'; const q = (fin || i.value).trim(); i.value = ''; if (q) asAsk(q); else if (continuous && AS_CALL) setTimeout(() => asListen(true), 600); } };
   try { rec.start(); } catch (e) { }
 }
 async function load() {
