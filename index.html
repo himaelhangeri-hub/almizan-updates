@@ -17,37 +17,37 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--tx);font-family:Tahoma,"Segoe UI",system-ui,sans-serif;padding:0 0 env(safe-area-inset-bottom)}
 header{background:#1e3a8a;color:#fff;padding:14px 16px calc(14px);position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:8px}
-header h1{font-size:20px;margin:0}header small{opacity:.8;font-size:13px;display:block;margin-top:2px}
+header h1{font-size:24px;margin:0}header small{opacity:.85;font-size:16px;display:block;margin-top:2px}
 button{font:inherit;cursor:pointer}
 #rf{background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:10px;padding:8px 12px;font-weight:700;font-size:15px}
-main{padding:14px 14px;max-width:900px;margin:auto}
+main{padding:10px 10px;max-width:1000px;margin:auto}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px}
-.card .k{font-size:14px;color:var(--mut);font-weight:700}
-.card .v{font-size:24px;font-weight:800;margin-top:4px;direction:ltr;text-align:right;font-variant-numeric:tabular-nums}
+.card .k{font-size:17px;color:var(--mut);font-weight:700}
+.card .v{font-size:28px;font-weight:800;margin-top:4px;direction:ltr;text-align:right;font-variant-numeric:tabular-nums}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-h2{font-size:16px;margin:18px 2px 8px;color:var(--mut)}
-.row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--bd);font-size:16px}
+h2{font-size:19px;margin:18px 2px 8px;color:var(--mut)}
+.row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--bd);font-size:19px}
 .row:last-child{border:0}.row b{direction:ltr;font-variant-numeric:tabular-nums;white-space:nowrap}
-.sub{font-size:13px;color:var(--mut)}
+.sub{font-size:16px;color:var(--mut)}
 .msg{margin:40px 16px;text-align:center;line-height:2}
 .flag{background:#fef3c7;color:#78350f;border-radius:12px;padding:12px 14px;font-size:15px;font-weight:700;margin-bottom:10px}
 @media(prefers-color-scheme:dark){.flag{background:#3b2e0b;color:#fde68a}}
 
 .as-wrap{display:flex;flex-direction:column;gap:10px}
-.as-chips{display:flex;gap:6px;flex-wrap:wrap}.as-chips button{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:999px;padding:9px 14px;font-size:15px;font-weight:700}
-.as-log{display:flex;flex-direction:column;gap:8px;min-height:40vh}
-.b{max-width:96%;border-radius:16px;padding:12px 14px;font-size:17px;line-height:1.9;white-space:pre-wrap;word-break:break-word}
+.as-chips{display:flex;gap:8px;flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}.as-chips::-webkit-scrollbar{display:none}.as-chips button{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:999px;padding:11px 18px;font-size:19px;font-weight:700;flex:none;white-space:nowrap}
+.as-log{display:flex;flex-direction:column;gap:12px;min-height:calc(100dvh - 270px)}
+.b{max-width:97%;border-radius:18px;padding:14px 16px;font-size:21px;line-height:1.85;white-space:pre-wrap;word-break:break-word}
 .b.q{align-self:flex-start;background:var(--pri);color:#fff}.b.a{align-self:flex-end;background:var(--card);border:1px solid var(--bd)}
-.b table{width:100%;border-collapse:collapse;font-size:15px;margin-top:8px;white-space:normal}.b th{background:rgba(100,116,139,.18);padding:7px 8px;text-align:right}.b td{padding:7px 8px;border-bottom:1px solid var(--bd);white-space:nowrap}
+.b table{width:100%;border-collapse:collapse;font-size:18px;margin-top:8px;white-space:normal}.b th{background:rgba(100,116,139,.18);padding:9px 10px;text-align:right}.b td{padding:9px 10px;border-bottom:1px solid var(--bd);white-space:nowrap}
 .tw{overflow-x:auto}
 .as-bar{position:sticky;bottom:0;background:var(--bg);padding:8px 0 calc(8px + env(safe-area-inset-bottom));display:flex;gap:6px;align-items:center}
-.as-bar input{flex:1;min-width:0;border:1px solid var(--bd);background:var(--card);color:var(--tx);border-radius:12px;padding:13px 14px;font:inherit;font-size:17px}
-.as-bar button{border:0;border-radius:12px;padding:13px 15px;font-weight:800;font-size:17px;background:var(--pri);color:#fff}
+.as-bar input{flex:1;min-width:0;border:1px solid var(--bd);background:var(--card);color:var(--tx);border-radius:12px;padding:15px 16px;font:inherit;font-size:21px}
+.as-bar button{border:0;border-radius:12px;padding:15px 17px;font-weight:800;font-size:21px;background:var(--pri);color:#fff}
 .as-bar button.alt{background:var(--card);color:var(--tx);border:1px solid var(--bd)}.as-bar button.on{background:#dc2626;color:#fff}
 .pin{max-width:320px;margin:36px auto;text-align:center}.pin input{width:100%;font-size:26px;letter-spacing:10px;text-align:center;border:1px solid var(--bd);background:var(--card);color:var(--tx);border-radius:14px;padding:12px;margin:12px 0}
-.pin button{width:100%;border:0;border-radius:12px;padding:14px;font-weight:800;background:var(--pri);color:#fff;font-size:17px}
-footer{padding:16px;text-align:center;font-size:12px;color:var(--mut)}
+.pin button{width:100%;border:0;border-radius:12px;padding:16px;font-weight:800;background:var(--pri);color:#fff;font-size:21px}
+footer{padding:16px;text-align:center;font-size:14px;color:var(--mut)}
 /* ===== واجهة محادثة بشكل واتساب (وضع المساعد فقط) ===== */
 body.chat{--wa-h:#008069;--wa-bg:#efeae2;--wa-out:#d9fdd3;--wa-in:#fff;--wa-tx:#111b21;--wa-mut:#667781;--wa-bar:#f0f2f5;--wa-send:#00a884;height:100dvh;display:flex;flex-direction:column;overflow:hidden;background:var(--wa-bg)}
 @media(prefers-color-scheme:dark){body.chat{--wa-h:#202c33;--wa-bg:#0b141a;--wa-out:#005c4b;--wa-in:#202c33;--wa-tx:#e9edef;--wa-mut:#8696a0;--wa-bar:#202c33;--wa-send:#00a884}}
@@ -77,6 +77,8 @@ body.chat .as-bar input{flex:1;border:0;background:var(--wa-in);color:var(--wa-t
 body.chat .as-bar input::placeholder{color:var(--wa-mut)}
 body.chat .as-bar #asGo{width:50px;height:50px;border-radius:50%;padding:0;background:var(--wa-send);color:#fff;display:flex;align-items:center;justify-content:center;flex:none;box-shadow:0 1px 2px rgba(0,0,0,.25)}
 body.chat .as-bar #asGo svg{width:24px;height:24px;fill:#fff}body.chat .as-bar #asGo.on{background:#dc2626;animation:wd 1s infinite}
+.as-bar{flex-wrap:wrap}.as-bar input{flex:1 1 100%;order:-1}.as-bar button{flex:1}.as-bar #asGo{flex:2}
+header{position:static}header h1{font-size:22px}
 </style>
 </head>
 <body>
@@ -209,7 +211,7 @@ let AS_INIT = false, AS_PIN = '', AS_LAST = '', AS_SPEAK = true, AS_CALL = false
     'محرم مُحَرَّم|صفر صِفْر|ربيع رَبِيع|الأول الْأَوَّل|الآخر الْآخِر|جمادى جُمَادَى|رجب رَجَب|شعبان شَعْبَان|رمضان رَمَضَان|شوال شَوَّال|ذو ذُو|القعدة الْقَعْدَة|الحجة الْحِجَّة|ميلادي مِيلَادِي|هجري هِجْرِي|لعام لِعَام|عام عَام|' +
     'من مِنْ|إلى إِلَى|على عَلَى|في فِي|عن عَنْ|مع مَعَ|هل هَلْ|كم كَمْ|لا لَا|نعم نَعَم|تم تَمَّ|قد قَدْ|' +
     'ريال رِيَال|ريالاً رِيَالًا|ريالات رِيَالَات|ريالين رِيَالَيْن|هللة هَلَلَة|هللات هَلَلَات|هللتين هَلَلَتَيْن|بالمئة بِالْمِئَة|' +
-    'الساعة السَّاعَة|ساعة سَاعَة|دقيقة دَقِيقَة|دقائق دَقَائِق|صباحاً صَبَاحًا|مساءً مَسَاءً|ظهراً ظُهْرًا|عصراً عَصْرًا|ليلاً لَيْلًا|نصف نِصْف|ربع رُبْع|يوم يَوْم|أيام أَيَّام|اليوم الْيَوْم|غداً غَدًا|أمس أَمْس|أسبوع أُسْبُوع|الأسبوع الْأُسْبُوع|شهر شَهْر|أشهر أَشْهُر|الشهر الشَّهْر|سنة سَنَة|السنة السَّنَة|' +
+    'الساعة السَّاعَة|ساعة سَاعَة|دقيقة دَقِيقَة|دقائق دَقَائِق|صباحاً صَبَاحًا|مساء مَسَاءُ|صباح صَبَاحُ|ظهراً ظُهْرًا|عصراً عَصْرًا|ليلاً لَيْلًا|نصف نِصْف|ربع رُبْع|يوم يَوْم|أيام أَيَّام|اليوم الْيَوْم|غداً غَدًا|أمس أَمْس|أسبوع أُسْبُوع|الأسبوع الْأُسْبُوع|شهر شَهْر|أشهر أَشْهُر|الشهر الشَّهْر|سنة سَنَة|السنة السَّنَة|' +
     'فاتورة فَاتُورَة|فواتير فَوَاتِير|الفواتير الْفَوَاتِير|مبيعات مَبِيعَات|المبيعات الْمَبِيعَات|مشتريات مُشْتَرَيَات|المشتريات الْمُشْتَرَيَات|قيد قَيْد|قيود قُيُود|حساب حِسَاب|حسابات حِسَابَات|رصيد رَصِيد|أرصدة أَرْصِدَة|ضريبة ضَرِيبَة|الضريبة الضَّرِيبَة|القيمة الْقِيمَة|المضافة الْمُضَافَة|الزكاة الزَّكَاة|الجمارك الْجَمَارِك|هيئة هَيْئَة|' +
     'عميل عَمِيل|عملاء عُمَلَاء|العملاء الْعُمَلَاء|مورد مُوَرِّد|موردين مُوَرِّدِين|الموردين الْمُوَرِّدِين|دائن دَائِن|دائنين دَائِنِين|مدين مَدِين|مدينين مَدِينِين|موظف مُوَظَّف|موظفين مُوَظَّفِين|الموظفين الْمُوَظَّفِين|راتب رَاتِب|رواتب رَوَاتِب|الرواتب الرَّوَاتِب|' +
     'إقامة إِقَامَة|إقامات إِقَامَات|الإقامات الْإِقَامَات|سلفة سُلْفَة|سلف سُلَف|غرامة غَرَامَة|غرامات غَرَامَات|الغرامات الْغَرَامَات|مخالفة مُخَالَفَة|مخالفات مُخَالَفَات|متأخرة مُتَأَخِّرَة|متأخرات مُتَأَخِّرَات|تحصيل تَحْصِيل|' +
@@ -272,7 +274,7 @@ function renderAssistant(d) {
   m.innerHTML = '<div class="as-wrap"><div class="as-chips">' + chips.map(c => '<button data-q="' + esc(c) + '">' + esc(c) + '</button>').join('') + '</div><div class="as-log" id="asLog"><div class="b a">أهلاً بك 👋 اسألني عن أي شيء في البرنامج: الحسابات والقيود والفواتير والعملاء والموردين والرواتب والإقامات والجوازات. يمكنك الكتابة أو الضغط على 🎤 للتحدث، أو 📞 لمحادثة صوتية متواصلة.</div></div>' +
     '<div class="as-bar"><button class="alt" id="asSp" title="الصوت">🔊</button><button class="alt" id="asCall" title="محادثة صوتية">📞</button><button class="alt" id="asMic" title="تحدث">🎤</button><input id="asIn" placeholder="اسأل أو تحدث…" autocomplete="off"><button id="asGo">إرسال</button></div></div>';
   m.querySelectorAll('.as-chips button').forEach(b => b.onclick = () => asAsk(b.dataset.q));
-  try { if (localStorage.getItem('almizan_autobrief') !== '0') setTimeout(() => { if (!AS_BUSY) asAsk('ملخص اليوم'); }, 700); } catch (x) { }   // يقرأ ملخص اليوم تلقائياً عند الفتح (اضغط 🔇 لإيقاف الصوت)
+  // الملخص لا يُقرأ تلقائياً: اسأل «ملخص اليوم» عند الحاجة
   document.getElementById('asGo').onclick = () => { const i = document.getElementById('asIn'); const q = i.value.trim(); i.value = ''; if (q) asAsk(q); };
   document.getElementById('asIn').onkeydown = e => { if (e.key === 'Enter') document.getElementById('asGo').click(); };
   document.getElementById('asSp').onclick = e => { AS_SPEAK = !AS_SPEAK; e.currentTarget.textContent = AS_SPEAK ? '🔊' : '🔇'; if (!AS_SPEAK) asStop(); };
